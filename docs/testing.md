@@ -25,7 +25,7 @@ docker build --platform linux/arm64 \
 
 image build では CI の依存導入と `pnpm build` まで行います。build 時には Debian package mirror、Node package registry / Corepack package source、PyPI、uv の image registry へアクセスします。タグは mutable で digest を固定していません。実際に使った image digest、build 対象 commit、worktree の dirty 状態を記録してください。image のサイズや build 時間は未計測です。
 
-`suite` は Node 22 image と Debian Bookworm の Python 3 を使います。Bookworm の Python は CI の Python 3.11 系に合わせる想定ですが、`actions/setup-python` と同じ patch version や Ubuntu image ではありません。apt package の個別 version も固定していません。
+`suite` は Node 22 image と Debian Bookworm の Python 3 を使います。CI は `ubuntu-latest` runner と Python 3.11 を使うため、suite の `linux/arm64` / Debian Bookworm は CI と同じ OS・architecture ではありません。Bookworm の Python は CI の Python 3.11 系に合わせる想定ですが、`actions/setup-python` と同じ patch version や Ubuntu image ではありません。apt package の個別 version も固定していません。
 
 各 job は次のように別々に実行します。runtime network は無効にし、container の loopback は使える状態にします。
 
@@ -83,7 +83,71 @@ docker build --platform linux/arm64 \
 
 build 前には `git rev-parse HEAD` と `git status --short` を記録します。各 image / cycle の manifest には、Linux architecture、Node / pnpm / Python / uv version、image ID と確認できた base digest、image 内で生成された `packages/db-engine/uv.lock`、Issue profile の torch / sentence-transformers 解決 version、model revision と model file hash、実行コマンド・status・警告全文を記録してください。digest や version が取得記録から確定できなければ、その項目は未確認と残します。
 
-実験には、`cl-nagoya/ruri-v3-30m` の必要ファイルを含む Hugging Face cache を利用者が用意します。Dockerfile は model repo の revision を固定していません。cache 内の `refs/main` が指す revision と model files の hash を確認し、実験記録に残してください。cache が揃っていることを仮定しません。モデルの取得は独立した承認が必要です。container は offline mode で起動するため、cache が欠けていれば model load は失敗し、network fallback はしません。
+実験では、`cl-nagoya/ruri-v3-30m` だけを含み、token を持たない Hugging Face Hub cache を使います。利用者の Hugging Face HOME や親ディレクトリは mount しません。CLI は `process.env` を `uv` に引き継ぎ、Python の `snapshot_download(repo_id=...)` は `cache_dir` を指定せず `HF_HUB_CACHE` を参照します。そのため container では `HF_HOME=/tmp/hf-home`、`HF_HUB_CACHE=/artifacts/hf-hub-cache` とし、host からは標準 cache layout の `hub/models--cl-nagoya--ruri-v3-30m` に相当する repo cache directory だけを read-only で渡します。token は mount 範囲にも含まれず、container 内の別 HOME にも渡しません。
+
+cache は空の専用ディレクトリに、公開 model を認証なしで取得して用意します。次は `issue164` image のbuild後、かつ model 取得を個別に許可された場合だけ実行する手順です。Docker daemon と Docker bridge network を使い、Hugging Face Hub とその配布先へ通信します。host HOME や資格情報は mount せず、Docker は host の環境変数を自動継承しないため token も渡しません。`HF_HUB_DISABLE_IMPLICIT_TOKEN=1` で暗黙の認証も無効にします。
+
+```bash
+MODEL_HOME="$(mktemp -d)"
+case "$MODEL_HOME" in
+  *,*) echo "Docker --mount source paths cannot contain commas." >&2; exit 1 ;;
+esac
+
+docker run --rm -i --platform linux/arm64 --network bridge \
+  --mount "type=bind,src=$MODEL_HOME,dst=/model-home" \
+  --env HOME=/tmp \
+  --env HF_HOME=/tmp/hf-home \
+  --env HF_HUB_CACHE=/model-home/hub \
+  --env HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
+  --env HF_HUB_OFFLINE=0 \
+  --env TRANSFORMERS_OFFLINE=0 \
+  --env HF_TOKEN= \
+  --env HUGGING_FACE_HUB_TOKEN= \
+  search-docs-test:issue164 python - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from huggingface_hub import snapshot_download
+
+repo_id = "cl-nagoya/ruri-v3-30m"
+home = Path("/model-home")
+hub_cache = Path(os.environ["HF_HUB_CACHE"])
+snapshot = Path(snapshot_download(repo_id=repo_id))
+repo_cache = hub_cache / "models--cl-nagoya--ruri-v3-30m"
+
+if (home / "token").exists():
+    raise SystemExit("Refusing to use a cache HOME containing a token.")
+model_caches = sorted(
+    path.name for path in hub_cache.glob("models--*") if path.is_dir()
+)
+if model_caches != ["models--cl-nagoya--ruri-v3-30m"]:
+    raise SystemExit(f"Unexpected model caches: {model_caches}")
+
+revision = (repo_cache / "refs" / "main").read_text().strip()
+if snapshot != repo_cache / "snapshots" / revision:
+    raise SystemExit("The resolved snapshot does not match refs/main.")
+root = repo_cache.resolve()
+files = {}
+for path in sorted(snapshot.rglob("*")):
+    if not path.is_file():
+        continue
+    resolved = path.resolve(strict=True)
+    if root not in resolved.parents:
+        raise SystemExit(f"Cache symlink escapes the model repo: {path}")
+    files[path.relative_to(snapshot).as_posix()] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+print(json.dumps({"repo": repo_id, "revision": revision, "files_sha256": files}, indent=2))
+PY
+
+MODEL_REPO_CACHE="$MODEL_HOME/hub/models--cl-nagoya--ruri-v3-30m"
+```
+
+取得後に表示された revision と file hash を実験記録へ保存します。model revision は製品設定で固定されていないため、これはその cache が参照する `main` の記録であり、将来の取得内容を固定するものではありません。`MODEL_REPO_CACHE` の中には `blobs` / `refs` / `snapshots` が含まれます。上の確認は snapshot symlink の参照先がこの repo cache 内にあること、他の model cache と token file がないことを確かめます。
+
+モデル取得後の実験用 container は offline mode で起動します。以下のように repo cache directory だけを read-only mountし、token や他 model の cache を渡しません。cache が欠けていれば model load は失敗し、network fallback はしません。
 
 macOS の Docker Desktop を含め、Docker daemon が Linux arm64 image を実行できる環境が必要です。実際の container 内で `uname -m` が `aarch64` でなければ中止してください。実験 container は host port を publish せず、`--network none`、独立した PID namespace、container 内の一時 `HOME` を使います。Docker socket は mount しません。結果ディレクトリと Hugging Face cache 以外は host から bind mount しません。
 
@@ -91,8 +155,11 @@ macOS の Docker Desktop を含め、Docker daemon が Linux arm64 image を実�
 
 ```bash
 RESULTS="$(mktemp -d)"
-HF_HOME_HOST="/path/to/verified/huggingface-home"
+MODEL_REPO_CACHE="/path/to/issue164-hf-home/hub/models--cl-nagoya--ruri-v3-30m"
 RUN_NAME="issue164-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+case "$RESULTS:$MODEL_REPO_CACHE" in
+  *,*) echo "Docker --mount source paths cannot contain commas." >&2; exit 1 ;;
+esac
 printf '%s\n' "$RUN_NAME" > "$RESULTS/container-name.txt"
 
 docker run --rm --init -it \
@@ -100,10 +167,11 @@ docker run --rm --init -it \
   --platform linux/arm64 \
   --network none \
   --mount "type=bind,src=$RESULTS,dst=/results" \
-  --mount "type=bind,src=$HF_HOME_HOST,dst=/artifacts/huggingface,readonly" \
+  --mount "type=bind,src=$MODEL_REPO_CACHE,dst=/artifacts/hf-hub-cache/models--cl-nagoya--ruri-v3-30m,readonly" \
   --env HOME=/tmp \
   --env UV_CACHE_DIR=/tmp/uv-cache \
-  --env HF_HOME=/artifacts/huggingface \
+  --env HF_HOME=/tmp/hf-home \
+  --env HF_HUB_CACHE=/artifacts/hf-hub-cache \
   --env HF_HUB_OFFLINE=1 \
   --env TRANSFORMERS_OFFLINE=1 \
   search-docs-test:issue164 bash
@@ -118,6 +186,8 @@ docker run --rm --init -it \
 - `ss -ltnp` の listener、`/dev/shm` の entry、存在する場合の `/proc/sysvipc/sem`。
 
 測定順は起動前、readiness 後・inference 前、inference 後、stop command 完了後です。通常 CLI の start / stop invocation の開始・終了時刻を別々に記録します。CLI から SIGTERM の配送時刻を直接取得する仕組みはないため、その時刻は invocation 区間内としか特定できません。停止後の追加観測は stop invocation 完了を起点に 0.1 / 1 / 10 / 60 秒を目安にし、各 snapshot の実際の開始・終了時刻と採取所要時間を残します。採取時間や前の採取の遅れで目標時刻を外れた場合は実測値を記録し、原子的・正確な間隔だったとは扱いません。
+
+通常 stop の出力には対象 PID と signal が表示されます。stop 直前の snapshot にある PID file の PID と listener owner PID、および stop 出力の対象 PID が一致することを照合して記録します。一致しない場合は結果を異常として扱い、追加 cycle へ進みません。
 
 container 内で次の関数を定義し、各段階で呼び出します。各ファイルの先頭・末尾時刻で snapshot 全体の所要時間を算出してください。
 

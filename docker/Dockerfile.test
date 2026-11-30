@@ -43,9 +43,11 @@ FROM test-base AS issue164
 RUN uv python install 3.12.16 \
     && uv sync --project packages/db-engine --python 3.12.16 --extra torch
 RUN pnpm build
+RUN mkdir -p /artifacts/hf-hub-cache/models--cl-nagoya--ruri-v3-30m
 ENV UV_PYTHON=3.12.16 \
     UV_OFFLINE=1 \
-    HF_HOME=/artifacts/huggingface \
+    HF_HOME=/tmp/hf-home \
+    HF_HUB_CACHE=/artifacts/hf-hub-cache \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
 CMD ["bash"]
