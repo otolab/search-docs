@@ -25,7 +25,10 @@ Embeddingサーバは自動検出できます。特定のサーバだけを使�
 ### 単体利用（大多数のユーザー）
 
 ```bash
-docker run --rm -i \
+docker run --name search-docs-mcp -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest
@@ -35,7 +38,21 @@ docker run --rm -i \
 
 → Embeddingサーバなし → ローカルモデルロード → 全部入りで動作
 
-MCP のプロセスログはコンテナ内の `/workspace/.search-docs/server.mcp.*.log` に出力されます。上記の `.search-docs` volume を使うとホスト側にも残ります。ログには PID・起動時刻・ランダムな instance ID が含まれるため、複数セッションもファイルごとに識別できます。保存先を変更する場合は `SEARCH_DOCS_LOG_PATH` をログのベースパスとして指定し、その親ディレクトリをホストへマウントしてください。
+MCP のアプリログはコンテナの stderr に出力され、Docker logging driver が収集します。上記の `.search-docs` volume は索引などのプロジェクトデータ用で、ログ保存には使いません。起動メタデータ（role・PID・起動時刻・バージョン・projectRoot）も `docker logs` で確認できます。
+
+この例は Docker Engine の `json-file` driver に、1ファイル 10 MiB・最大3ファイルのローテーションを指定しています。標準の `json-file` driver は、Docker daemon 側で別途設定されていない限りサイズ上限がありません。`--log-opt` を省くと有限保持は保証されません。
+
+コンテナが動作中なら別のターミナルからログを追えます。停止後も確認する場合はコンテナを削除せず、取得後に明示的に削除してください:
+
+```bash
+docker logs -f search-docs-mcp
+docker logs search-docs-mcp
+docker rm search-docs-mcp
+```
+
+`docker run --rm` は終了時にコンテナとローカルの `json-file` ログを削除するため、終了後の `docker logs` は使えません。この挙動はDocker Desktop上で、`json-file` driverを指定した短命コンテナを起動・終了して確認しました。実行中に取得するか、終了後も調べる必要がある場合は `--rm` を外し、名前付きコンテナをログ取得後に削除してください。
+
+`SEARCH_DOCS_LOG_PATH` はホスト上で動くMCP・serverのファイルログ先として引き続き使われます。Docker MCPではファイル出力に使わず、環境変数が渡された場合は無視したことをstderrに警告してDocker logging driverへ出力します。Docker MCPカタログの `docker mcp run` 経由では、このガイドのdriver設定や終了後のログ取得を確認していません。使用する場合は、その起動経路が採用するdriverと保持設定を個別に確認してください。
 
 ### 共有利用（ヘビーユーザー / 複数プロジェクト）
 
@@ -53,6 +70,9 @@ docker run -d \
 
 # 各プロジェクト: MCPサーバ（WatcherProcess内蔵、heartbeat調停で自動協調）
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest
@@ -85,6 +105,9 @@ search-docs embedding start
 
 # 各プロジェクト: Docker MCPサーバ（自動的にホスト側のEmbeddingサーバを検出）
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest
@@ -112,14 +135,14 @@ docker run --rm -i \
 | 変数 | 説明 | デフォルト |
 |------|------|-----------|
 | `EMBEDDING_URL` | builtin の `indexing.embedding.url` がなければ使用するURL。設定時は選ばれたURLへの接続が必須 | - |
-| `SEARCH_DOCS_LOG_PATH` | MCP / サーバプロセスログのベースパス。実ファイル名には role とプロセス識別子が付く | `.search-docs/server.log` |
+| `SEARCH_DOCS_LOG_PATH` | 非DockerのMCP / サーバプロセスログのベースパス。Docker MCPでは無視され、stderrに警告を出してlogging driverへ記録 | 非Dockerでは `.search-docs/server.log` |
 | `EMBEDDING_MODEL` | Ollamaで使用するモデル名。Ollama利用時は必須 | - |
 | `EMBEDDING_SERVER_PORT` | Embeddingサーバポート | `24281` |
 | `EMBEDDING_RUNTIME` | standalone Embedding サーバのランタイム（`onnx` または `torch`） | `onnx` |
 
 **注**: 以前の `SEARCH_DOCS_DOCKER_EMBEDDING_URL` 環境変数は廃止されました。`EmbeddingServerProcess`が自動検出するため不要です。
 
-ログはプロセスごとに最大約 4 MiB（現行 1 MiB + 3世代）を保持し、次回起動時に終了済みの古いログセットを整理します。稼働中または生存状態を確定できないプロセスのログは削除されません。コンテナを削除する前にログを残したい場合は、保存先ディレクトリを volume としてマウントしてください。
+非DockerのMCP・server・CLIは、プロセス別ファイルで現行1 MiB + 3世代を保持し、終了済みプロセスのログセットを次回起動時に整理します。Docker MCPの保持はlogging driverが担います。`json-file` を使う場合は各コンテナに `max-size` と `max-file` を指定してください。Docker daemonの標準設定や別driverの保持期間はこのアプリでは制御しません。
 
 ## Embeddingサーバ自動検出
 
@@ -180,6 +203,9 @@ Stage 3: runtime        ─ 実行環境（Node + Python + 成果物 + モデル
 ```bash
 ollama pull qwen3-embedding:0.6b
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v "${PWD}:/workspace:ro" \
   -v "${PWD}/.search-docs:/workspace/.search-docs" \
   -e EMBEDDING_URL=http://host.docker.internal:11434 \

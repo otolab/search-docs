@@ -137,7 +137,7 @@ search-docs-server start --port 24280
 - ログファイル: `.search-docs/server.server.<PID>.<起動時刻>.<instance ID>.log`
 - CLI 起動ログ: `.search-docs/server.cli.<PID>.<起動時刻>.<instance ID>.log`
 
-ログはプロセスごとに分かれ、先頭に起動形態・PID・バージョン・projectRoot を記録します。`--log` または `SEARCH_DOCS_LOG_PATH` を指定すると、指定したパスをベースに同じ形式のファイルを作ります。MCP サーバは `server.mcp.<PID>.<起動時刻>.<instance ID>.log` を使います。
+ホスト上の server・CLI・MCP は、プロセスごとのログファイルに起動形態・PID・バージョン・projectRoot を記録します。`--log` または `SEARCH_DOCS_LOG_PATH` を指定すると、指定したパスをベースに同じ形式のファイルを作ります。Docker MCPはこのファイル整理に参加せず、アプリログと起動メタデータをstderrからDocker logging driverへ渡します。Docker MCPで `SEARCH_DOCS_LOG_PATH` を指定した場合は無視したことを警告します。
 
 #### 4. Configuration Loader
 
@@ -388,6 +388,9 @@ export interface SearchDocsService {
 ```bash
 # Docker版（推奨）
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest

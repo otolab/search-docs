@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -173,6 +173,100 @@ describe('process-scoped log redirection', () => {
       expect(log).toContain('[ERROR] fixture-console-error');
     } finally { await rm(root, { recursive: true, force: true }); }
   });
+
+  it('keeps MCP console and normal debug logs off stdout when stdout is a TTY', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mcp-tty-log-'));
+    try {
+      for (const mode of ['normal', 'tty']) {
+        const result = await runProcessLogFixture(join(root, `${mode}.log`), 'mcp', mode);
+        expect(result.code).toBe(0);
+        expect(result.stdout).toBe('');
+
+        if (mode === 'tty') {
+          expect(result.stderr).toContain('fixture-console-warning');
+          expect(result.stderr).toContain('fixture-console-error');
+          expect(result.stderr).toContain('[mcp-server] fixture-debug-log');
+        } else {
+          expect(result.stderr).toBe('');
+        }
+        expect(result.stderr).not.toContain('fixture-normal-debug-log');
+
+        const files = (await readdir(root)).filter(name => name.startsWith(`${mode}.mcp.`) && name.endsWith('.log'));
+        expect(files).toHaveLength(1);
+        const log = await readFile(join(root, files[0]), 'utf8');
+        expect(log).toContain('fixture-console-log');
+        expect(log).toContain('[WARN] fixture-console-warning');
+        expect(log).toContain('[ERROR] fixture-console-error');
+        expect(log).toContain('fixture-console-info');
+        expect(log).toContain('fixture-console-debug');
+        expect(log).toContain('fixture-normal-debug-log');
+        if (mode === 'tty') expect(log).toContain('[mcp-server] fixture-debug-log');
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('routes Docker MCP logs and startup metadata to stderr without creating log files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mcp-docker-log-'));
+    try {
+      const basePath = join(root, 'custom.log');
+      for (const mode of ['docker', 'docker-tty']) {
+        const result = await runProcessLogFixture(basePath, 'mcp', mode);
+        expect(result.code).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('"role":"mcp"');
+        expect(result.stderr).toContain('"version":"fixture-version"');
+        expect(result.stderr).toContain(`"projectRoot":"${process.cwd()}"`);
+        expect(result.stderr).toContain('"logDestination":"docker-stderr"');
+        expect(result.stderr).toContain('fixture-console-log');
+        expect(result.stderr).toContain('fixture-console-info');
+        expect(result.stderr).toContain('fixture-console-debug');
+        expect(result.stderr).toContain('fixture-normal-debug-log');
+      }
+      expect(await readdir(root)).toEqual([]);
+      await expect(access(basePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('does not use SEARCH_DOCS_LOG_PATH for Docker MCP and warns while retaining stderr logs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mcp-docker-entry-'));
+    const project = join(root, 'project');
+    await mkdir(project);
+    const customLogPath = join(root, 'custom.log');
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      DEBUG: '1',
+      IS_DOCKER: 'true',
+      SEARCH_DOCS_LOG_PATH: customLogPath,
+    };
+    const child = spawn(process.execPath, [
+      join(process.cwd(), '../mcp-server/dist/server.js'),
+      '--project-dir',
+      project,
+    ], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+
+    try {
+      await vi.waitFor(() => {
+        expect(stderr).toContain('Process log initialized: Docker logging driver (stderr)');
+      }, { timeout: 15000 });
+      expect(stdout).toBe('');
+      expect(stderr).toContain('"role":"mcp"');
+      expect(stderr).toContain('"logDestination":"docker-stderr"');
+      expect(stderr).toContain('SEARCH_DOCS_LOG_PATH is ignored in Docker');
+      expect(stderr).toContain('[mcp-server] Working directory:');
+      await expect(access(customLogPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(join(project, '.search-docs'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        await new Promise<void>(resolve => child.once('close', () => resolve()));
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30000);
 
   it('uses a distinct filename even when a PID and start timestamp are reused', async () => {
     const root = await mkdtemp(join(tmpdir(), 'process-log-pid-reuse-'));

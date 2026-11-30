@@ -3,6 +3,7 @@
  */
 
 import * as path from 'path';
+import { Console } from 'node:console';
 import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
@@ -11,10 +12,11 @@ import {
   unlinkSync,
   type Dirent,
 } from 'fs';
+import { Writable } from 'node:stream';
 import { RotatingWriteStream } from './rotating-log.js';
 
 const MAX_RETAINED_INACTIVE_PROCESS_LOGS = 10;
-let activeLogStream: RotatingWriteStream | undefined;
+let activeLogWriter: ((message: string) => void) | undefined;
 
 export interface ProcessLogMetadata {
   /** 起動形態。ファイル名とログ先頭に記録する。 */
@@ -40,11 +42,23 @@ export function setupLogRedirect(logPath: string, metadata?: ProcessLogMetadata)
   const actualLogPath = processLog?.logPath ?? logPath;
   mkdirSync(path.dirname(actualLogPath), { recursive: true });
   const logStream = processLog?.stream ?? new RotatingWriteStream(actualLogPath);
-  activeLogStream = logStream;
+  activeLogWriter = message => logStream.write(message);
 
   const originalLog = console.log;
   const originalError = console.error;
   const originalWarn = console.warn;
+
+  if (metadata?.role === 'mcp') {
+    const consoleOutput = createConsoleOutput(message => logStream.write(message));
+    const consoleErrorOutput = createConsoleOutput(
+      message => logStream.write(message),
+      process.stdout.isTTY ? process.stderr : undefined,
+    );
+    Object.assign(console, new Console({
+      stdout: consoleOutput,
+      stderr: consoleErrorOutput,
+    }));
+  }
 
   console.log = (...args: unknown[]) => { logStream.write(formatMessage(args)); };
   console.error = (...args: unknown[]) => { logStream.write(formatMessage(['[ERROR]', ...args])); };
@@ -52,7 +66,11 @@ export function setupLogRedirect(logPath: string, metadata?: ProcessLogMetadata)
 
   // フォアグラウンドモードではコンソールにも出力
   if (process.stdout.isTTY) {
-    console.log = (...args: unknown[]) => { logStream.write(formatMessage(args)); originalLog(...args); };
+    console.log = (...args: unknown[]) => {
+      logStream.write(formatMessage(args));
+      // MCP の stdout は JSON-RPC 用なので、TTY 接続でもログを流さない。
+      if (metadata?.role !== 'mcp') originalLog(...args);
+    };
     console.error = (...args: unknown[]) => { logStream.write(formatMessage(['[ERROR]', ...args])); originalError(...args); };
     console.warn = (...args: unknown[]) => { logStream.write(formatMessage(['[WARN]', ...args])); originalWarn(...args); };
   }
@@ -60,9 +78,51 @@ export function setupLogRedirect(logPath: string, metadata?: ProcessLogMetadata)
   if (metadata) return actualLogPath;
 }
 
+/**
+ * Docker MCP用。プロセスログファイルを作らず、consoleとdebugLogをstderrへ送り、
+ * Docker logging driverに収集させる。
+ */
+export function setupStderrLogRedirect(metadata: ProcessLogMetadata): void {
+  const startedAt = metadata.startedAt ?? new Date().toISOString();
+  activeLogWriter = message => { process.stderr.write(message); };
+
+  const dockerOutput = createConsoleOutput(message => process.stderr.write(message));
+  Object.assign(console, new Console({
+    stdout: dockerOutput,
+    stderr: dockerOutput,
+  }));
+
+  const processInfo = {
+    role: metadata.role,
+    pid: process.pid,
+    startedAt,
+    version: metadata.version,
+    projectRoot: metadata.projectRoot,
+    logDestination: 'docker-stderr',
+  };
+  writeLogRedirect(`search-docs process start ${JSON.stringify(processInfo)}`);
+}
+
 /** console を経由せず、初期化済みプロセスログへだけ書き込む。 */
 export function writeLogRedirect(...args: unknown[]): void {
-  activeLogStream?.write(formatMessage(args));
+  activeLogWriter?.(formatMessage(args));
+}
+
+function createConsoleOutput(
+  write: (message: string) => void,
+  mirror?: NodeJS.WriteStream,
+): Writable {
+  return new Writable({
+    write(chunk: Buffer | string, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString();
+      for (const part of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+        const line = part.endsWith('\n') ? part.slice(0, -1) : part;
+        write(formatMessage([line]));
+      }
+      if (mirror) mirror.write(text, callback);
+      else callback();
+    },
+  });
 }
 
 function formatMessage(args: unknown[]): string {

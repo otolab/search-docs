@@ -4,4 +4,4 @@
 "@search-docs/cli": patch
 ---
 
-Separate server, MCP, and CLI logs by process, record startup metadata, and bound rotated log history while preserving active-process logs (#179).
+Separate non-Docker server, MCP, and CLI logs by process, record startup metadata, and bound rotated log history. Docker MCP logs go to the container logging driver instead of project log files (#179).

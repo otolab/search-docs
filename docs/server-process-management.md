@@ -77,11 +77,13 @@ PIDファイルはプロジェクトルート内の`.search-docs/`ディレク�
 └── .search-docs/
     ├── server.pid      # PIDファイル
     ├── server.server.<PID>.<起動時刻>.<instance ID>.log # HTTP サーバログ
-    ├── server.mcp.<PID>.<起動時刻>.<instance ID>.log    # MCP サーバログ
+    ├── server.mcp.<PID>.<起動時刻>.<instance ID>.log    # ホスト上のMCPログ
     ├── server.cli.<PID>.<起動時刻>.<instance ID>.log    # CLI 起動ログ
     ├── documents/      # ドキュメントストレージ
     └── index/          # LanceDB インデックス
 ```
+
+Docker MCPは上記のプロセス別ファイルを作らず、stderrをDocker logging driverへ渡します。`.search-docs` volumeは文書・索引用であり、Docker MCPのログ保持はdriver側で設定します。
 
 **パス**: `<project-root>/.search-docs/server.pid`
 

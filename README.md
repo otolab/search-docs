@@ -50,6 +50,9 @@ AIエージェント / CLI / API
       "command": "docker",
       "args": [
         "run", "--rm", "-i",
+        "--log-driver=json-file",
+        "--log-opt", "max-size=10m",
+        "--log-opt", "max-file=3",
         "-v", ".:/workspace:ro",
         "-v", "./.search-docs:/workspace/.search-docs",
         "otolab/search-docs-mcp:latest",
@@ -63,6 +66,8 @@ AIエージェント / CLI / API
 **ボリュームマウント**:
 - `.:/workspace:ro` — プロジェクトのドキュメントを読み取り専用でマウント
 - `./.search-docs:/workspace/.search-docs` — インデックスデータの永続化（読み書き）
+
+Docker MCPのアプリログはstderrから `json-file` logging driverへ送られます。上記の設定は保持量を制限しますが、`--rm` のためコンテナ終了後はローカルログも削除されます。終了後に `docker logs` で確認する場合は、[Docker構成ガイド](docs/docker-deployment.md)の名前付きコンテナ例を使ってください。
 
 その後、Claude Codeで：
 1. 「search-docsのセットアップをお願い」と依頼

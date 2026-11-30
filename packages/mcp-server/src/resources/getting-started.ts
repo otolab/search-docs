@@ -6,10 +6,13 @@ export const GETTING_STARTED_CONTENT = `# search-docsをはじめる
 
 \`\`\`bash
 claude mcp add search-docs -- docker run --rm -i \\
+  --log-driver=json-file --log-opt max-size=10m --log-opt max-file=3 \\
   -v .:/workspace:ro \\
   -v ./.search-docs:/workspace/.search-docs \\
   otolab/search-docs-mcp:latest
 \`\`\`
+
+Docker MCPのアプリログはstderrからlogging driverへ送られます。この例は \`json-file\` の保持量を制限しますが、\`--rm\` のため終了後にコンテナログは取得できません。終了後も確認する場合はDocker構成ガイドの名前付きコンテナ例を使ってください。
 
 ### 方法2: Claude Code + npx版
 

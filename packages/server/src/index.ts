@@ -16,6 +16,7 @@ export { EmbeddingServerProcess, type EmbeddingServerOptions } from './embedding
 export {
   createProcessLogStream,
   setupLogRedirect,
+  setupStderrLogRedirect,
   type ProcessLogMetadata,
   writeLogRedirect,
 } from './utils/log-redirect.js';

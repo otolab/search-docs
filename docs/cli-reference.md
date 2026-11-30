@@ -756,12 +756,16 @@ search-docs embedding start
 
 # Docker MCPサーバを起動（自動的にホスト側のEmbeddingサーバを検出）
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest
 ```
 
 **注**: Docker MCP カタログに登録完了後は `docker mcp run search-docs` でも利用可能になります。
+Docker MCPのアプリログはstderrからlogging driverへ渡ります。この例では `json-file` の保持量を制限していますが、`--rm` によって終了後にコンテナとログが削除されます。終了後もログを読む場合は[Docker構成ガイド](./docker-deployment.md)を参照してください。
 
 詳細は [Docker構成](./docker-deployment.md) を参照してください。
 

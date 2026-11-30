@@ -9,7 +9,12 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Command } from 'commander';
 import { createRequire } from 'module';
 import * as path from 'path';
-import { setupLogRedirect, StrictSafetyError, writeLogRedirect } from '@search-docs/server';
+import {
+  setupLogRedirect,
+  setupStderrLogRedirect,
+  StrictSafetyError,
+  writeLogRedirect,
+} from '@search-docs/server';
 
 import { detectSystemState, createService, type SystemState, type ServiceInstances } from './state.js';
 import { ServerManager } from './server-manager.js';
@@ -134,17 +139,28 @@ async function main() {
   const systemState = await detectSystemState(cwd);
   const startedAt = new Date().toISOString();
 
-  // プロセスごとのログへconsole.*とdebugLogを集約する。
-  const logPath = process.env.SEARCH_DOCS_LOG_PATH
-    || path.join(systemState.projectRoot, '.search-docs', 'server.log');
-  const actualLogPath = setupLogRedirect(logPath, {
+  const logMetadata = {
     role: 'mcp',
     version: VERSION,
     projectRoot: systemState.projectRoot,
     startedAt,
-  });
+  } as const;
 
-  console.log(`[mcp-server] Process log initialized: ${actualLogPath}`);
+  if (process.env.IS_DOCKER === 'true') {
+    // Docker MCP logs belong to the container's logging driver, not a shared project file.
+    setupStderrLogRedirect(logMetadata);
+    if (process.env.SEARCH_DOCS_LOG_PATH) {
+      console.warn(
+        '[mcp-server] SEARCH_DOCS_LOG_PATH is ignored in Docker; use the Docker logging driver for MCP logs.',
+      );
+    }
+    console.log('[mcp-server] Process log initialized: Docker logging driver (stderr)');
+  } else {
+    const logPath = process.env.SEARCH_DOCS_LOG_PATH
+      || path.join(systemState.projectRoot, '.search-docs', 'server.log');
+    const actualLogPath = setupLogRedirect(logPath, logMetadata);
+    console.log(`[mcp-server] Process log initialized: ${actualLogPath}`);
+  }
   debugLog(`Working directory: ${cwd}`);
 
   const requestGate = new RequestGate();
