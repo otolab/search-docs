@@ -1,5 +1,31 @@
 # @search-docs/db-engine
 
+## 1.6.2
+
+### Patch Changes
+
+- c4e1082: Keep every LanceDB connection in sync with the latest table version (5s read consistency interval) and retry once after reopening the table when a read hits a file removed by cleanup, so non-writer processes no longer fail with `lance error: Not found` (#173).
+
+## 1.6.1
+
+### Patch Changes
+
+- 6ce582d: Remove admission lock serialization from normal startup so concurrent MCP/server launches no longer time out or leave a stale `admission` lock that blocks every later startup (#180).
+
+## 1.6.0
+
+### Minor Changes
+
+- 38c9e68: Add embedding model prefetch and configurable startup readiness timeouts, and clean up local embedding subprocesses on failures.
+
+### Patch Changes
+
+- 9b09509: Python 3.14 に対応し、torch ランタイムの選択時に必要な依存関係を利用できるようにします。
+- be9bf8e: Add read-only diagnostics for duplicate section trees and reduce redundant index requests.
+- 7ed5435: Fix writer heartbeat expiry checks in non-UTC timezones.
+- Updated dependencies [5f70f6f]
+  - @search-docs/types@1.6.0
+
 ## 1.5.9
 
 ### Patch Changes

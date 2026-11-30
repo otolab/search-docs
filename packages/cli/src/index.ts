@@ -250,7 +250,10 @@ embeddingCmd
 embeddingCmd
   .command('stop')
   .description('Embeddingサーバを停止')
-  .option('--port <port>', '停止対象のポート番号（PIDファイルがない外部サーバにも使用）')
+  .option(
+    '--port <port>',
+    '停止対象のポート番号（管理記録が一意なら省略可。複数/判別不能なら --port を指定。PID 記録のない外部サーバを止める場合も --port が必要）',
+  )
   .option('--force', 'SIGKILL/taskkill /Fで直ちに停止')
   .action((options: EmbeddingStopOptions) => {
     void executeEmbeddingStop(options);
@@ -259,7 +262,7 @@ embeddingCmd
 embeddingCmd
   .command('status')
   .description('Embeddingサーバのステータスを確認')
-  .option('--port <port>', 'ポート番号（省略時はPIDファイルのport、なければ24281）')
+  .option('--port <port>', '確認するポート番号（省略時: 一意なPID記録のport。複数/判別不能なら指定必須。記録なしは24281）')
   .option('--verbose', '各チェック結果と診断情報を表示')
   .option('--repair', 'stale PIDファイルを削除して再確認')
   .option('--probe', '実際の推論パスをプローブ')
@@ -276,10 +279,28 @@ const maintenanceCmd = program
 
 maintenanceCmd
   .command('repair')
-  .description('LanceDBテーブルの破損を検出・修復')
+  .description('LanceDB テーブルの読み取りを確認')
   .action(async () => {
     const { executeMaintenanceRepair } = await import('./commands/maintenance/repair.js');
     await executeMaintenanceRepair({ config: globalConfigPath });
+  });
+
+
+maintenanceCmd
+  .command('force-repair')
+  .description('読めない指定テーブルの強制修復（初回はプレビュー）')
+  .requiredOption('--table <name>', '対象テーブル')
+  .option('--confirm <token>', 'プレビューに表示された確認値')
+  .option('--backup', 'バックアップ済みであることを確認')
+  .option('--isolated', '全アクセス停止と専用領域を確認')
+  .action(async (options: { table: string; confirm?: string; backup?: boolean; isolated?: boolean }) => {
+    try {
+      const { executeForceRepair } = await import('./commands/maintenance/force-repair.js');
+      await executeForceRepair({ ...options, config: globalConfigPath });
+    } catch (error) {
+      console.error('Error:', (error as Error).message);
+      process.exitCode = 1;
+    }
   });
 
 

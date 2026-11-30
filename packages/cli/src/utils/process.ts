@@ -113,11 +113,8 @@ function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
     process.kill(-pid, signal);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-      // The group leader can exit before its child. Fall back to the leader
-      // only when there is no group left to signal.
-      if (isProcessAlive(pid)) {
-        process.kill(pid, signal);
-      }
+      // Never fall back to the numeric leader PID here: it may already have
+      // been reused for an unrelated process after the original group ended.
       return;
     }
     throw error;
@@ -186,54 +183,36 @@ async function killProcessWindows(
   timeout: number,
   force: boolean = false,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const killProcess = spawn('taskkill', [
-      '/PID',
-      pid.toString(),
-      ...(force ? ['/F'] : []),
-      '/T', // サブプロセスも終了
-    ]);
-
-    if (force) {
-      killProcess.on('close', (code) => {
-        if (code === 0 || code === 128) resolve();
-        else reject(new Error(`taskkill failed with code ${code}`));
-      });
-      killProcess.on('error', reject);
-      return;
-    }
-
-    const timeoutId = setTimeout(() => {
-      // タイムアウト: 強制終了
-      const forceKill = spawn('taskkill', [
-        '/PID',
-        pid.toString(),
-        '/F', // 強制終了
-        '/T',
-      ]);
-
-      forceKill.on('close', () => {
-        resolve();
-      });
-
-      forceKill.on('error', reject);
-    }, timeout);
-
-    killProcess.on('close', (code) => {
-      clearTimeout(timeoutId);
-      if (code === 0 || code === 128) {
-        // 128: プロセスが見つからない（既に終了している）
-        resolve();
-      } else {
-        reject(new Error(`taskkill failed with code ${code}`));
-      }
-    });
-
-    killProcess.on('error', (error) => {
-      clearTimeout(timeoutId);
-      reject(error);
+  const runTaskkill = (forced: boolean): Promise<void> => new Promise((resolve, reject) => {
+    const child = spawn('taskkill', ['/PID', String(pid), ...(forced ? ['/F'] : []), '/T']);
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`taskkill${forced ? ' /F' : ''} failed with code ${code}`));
     });
   });
+
+  if (force) {
+    await runTaskkill(true);
+  } else {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const graceful = runTaskkill(false);
+    try {
+      await Promise.race([
+        graceful,
+        new Promise<void>((resolve) => {
+          timeoutId = setTimeout(() => { timedOut = true; resolve(); }, timeout);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (timedOut) await runTaskkill(true);
+  }
+  if (!(await waitForProcessExit(pid, 1000))) {
+    throw new Error(`Process ${pid} did not exit after taskkill`);
+  }
 }
 
 /**
@@ -305,9 +284,42 @@ function execText(command: string, args: string[]): string | null {
   }
 }
 
-function commandForProcess(pid: number): string | undefined {
-  const command = execText('ps', ['-p', String(pid), '-o', 'command=']);
+export function getProcessCommand(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+
+  if (process.platform === 'win32') {
+    const command = execText('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`,
+    ]);
+    return command || undefined;
+  }
+
+  // -ww prevents ps from trimming long Python argument lists, including the
+  // per-launch identity used to verify which process owns the listener.
+  const command = execText('ps', ['-ww', '-p', String(pid), '-o', 'command=']);
   return command || undefined;
+}
+
+/**
+ * Cleanup only a process tree whose current leader still carries the caller's
+ * launch marker. This is used for failed embedding startups, where a port
+ * owner discovered later may be an unrelated server.
+ */
+export async function killProcessTreeWithCommandMarker(
+  pid: number,
+  marker: string,
+  timeout: number = 5000,
+): Promise<void> {
+  const command = getProcessCommand(pid);
+  if (!marker || !command?.includes(marker)) {
+    throw new Error(
+      `Cannot verify that PID ${pid} is still the spawned launcher; refusing to kill its process tree.`,
+    );
+  }
+  await killProcessTree(pid, timeout);
 }
 
 /**
@@ -328,7 +340,7 @@ export function getListeningProcess(port: number): ListeningProcess | null {
       const state = columns[3].toUpperCase();
       if (state !== 'LISTENING' || !localAddress.endsWith(`:${port}`)) continue;
       const pid = Number(columns[4]);
-      if (Number.isInteger(pid) && pid > 0) return { pid, command: commandForProcess(pid) };
+      if (Number.isInteger(pid) && pid > 0) return { pid, command: getProcessCommand(pid) };
     }
     return null;
   }
@@ -336,7 +348,7 @@ export function getListeningProcess(port: number): ListeningProcess | null {
   const lsof = execText('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
   if (lsof) {
     const pid = Number(lsof.split(/\s+/)[0]);
-    if (Number.isInteger(pid) && pid > 0) return { pid, command: commandForProcess(pid) };
+    if (Number.isInteger(pid) && pid > 0) return { pid, command: getProcessCommand(pid) };
   }
 
   const ss = execText('ss', ['-ltnp']);
@@ -346,7 +358,7 @@ export function getListeningProcess(port: number): ListeningProcess | null {
       const match = line.match(/pid=(\d+)/);
       if (match) {
         const pid = Number(match[1]);
-        return { pid, command: commandForProcess(pid) };
+        return { pid, command: getProcessCommand(pid) };
       }
     }
   }
@@ -358,7 +370,7 @@ export function getListeningProcess(port: number): ListeningProcess | null {
       const match = line.match(/\s(\d+)\/[^\s]+\s*$/);
       if (match) {
         const pid = Number(match[1]);
-        return { pid, command: commandForProcess(pid) };
+        return { pid, command: getProcessCommand(pid) };
       }
     }
   }

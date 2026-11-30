@@ -66,6 +66,39 @@ export class FileDiscovery {
   }
 
   /**
+   * 新しく作られたディレクトリ配下から、設定に合うMarkdownファイルを検索する。
+   * @returns プロジェクトルートからの相対パス一覧
+   */
+  async findFilesUnder(directory: string): Promise<string[]> {
+    if (this.respectGitignore && !this.ignoreFilter) {
+      await this.loadGitignore();
+    }
+
+    const absoluteDirectory = path.resolve(this.rootDir, directory);
+    const relativeDirectory = path.relative(this.rootDir, absoluteDirectory);
+    if (
+      relativeDirectory === '' ||
+      relativeDirectory === '..' ||
+      relativeDirectory.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeDirectory)
+    ) {
+      return [];
+    }
+
+    const files = await fg('**/*.md', {
+      cwd: absoluteDirectory,
+      absolute: false,
+      onlyFiles: true,
+      dot: false,
+    });
+    const rootRelativeFiles = files.map(filePath =>
+      path.join(relativeDirectory, filePath).split(path.sep).join('/'),
+    );
+
+    return rootRelativeFiles.filter(filePath => !this.shouldIgnore(filePath));
+  }
+
+  /**
    * パスがパターンにマッチするか判定
    * @param filePath ファイルパス（相対パス）
    * @returns マッチする場合true

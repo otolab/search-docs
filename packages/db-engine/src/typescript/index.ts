@@ -1287,7 +1287,8 @@ export class DBEngine extends EventEmitter {
    */
   async updateManyIndexRequests(
     filter: Partial<IndexRequestFilter>,
-    updates: Partial<Omit<IndexRequest, 'id' | 'documentPath' | 'documentHash' | 'createdAt'>>
+    updates: Partial<Omit<IndexRequest, 'id' | 'documentPath' | 'documentHash' | 'createdAt'>>,
+    options: { refreshConnection?: boolean } = {}
   ): Promise<{ updated: boolean; count: number }> {
     // camelCase → snake_caseに変換
     const pythonFilter: Record<string, unknown> = {};
@@ -1317,6 +1318,7 @@ export class DBEngine extends EventEmitter {
     const pythonParams = {
       filter: pythonFilter,
       updates: pythonUpdates,
+      refresh_connection: options.refreshConnection ?? false,
     };
 
     const result = await this.sendRequest('updateManyIndexRequests', pythonParams);
@@ -1338,6 +1340,18 @@ export class DBEngine extends EventEmitter {
     const result = await this.sendRequest('getPathsWithStatus', { statuses });
     const response = result as { paths: string[] };
     return response.paths;
+  }
+
+  async probeRepairTable(table: 'sections' | 'index_requests' | 'writer_heartbeat'): Promise<{ readable: boolean; error?: string }> {
+    return await this.sendRequest('probeRepairTable', { table }) as { readable: boolean; error?: string };
+  }
+
+  async recreateRepairTable(table: 'sections' | 'index_requests' | 'writer_heartbeat', dimension: number): Promise<void> {
+    await this.sendRequest('recreateRepairTable', { table, dimension });
+  }
+
+  async checkRepairDimension(dimension: number): Promise<void> {
+    await this.sendRequest('checkRepairDimension', { dimension });
   }
 
   // ========================================
@@ -1407,4 +1421,4 @@ export class DBEngine extends EventEmitter {
 
 export default DBEngine;
 
-export { MaintenanceLock, acquireStandardStorageRegistration } from './maintenance-lock.js';
+export { MaintenanceLock, acquireStandardStorageRegistration, strictMaintenanceLock } from './maintenance-lock.js';

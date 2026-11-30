@@ -9,6 +9,8 @@ import { join } from 'node:path';
 type WatcherProcessInternals = {
   writerId: string;
   writerState: 'sleeping' | 'claiming' | 'watching';
+  claimAttempted: boolean;
+  coordination: Promise<void> | null;
   watcher?: {
     isRunning: () => boolean;
     stop: () => Promise<void>;
@@ -442,7 +444,11 @@ describe('WatcherProcess recovery and shutdown', () => {
     const internal = internals(instance);
     internal.startHeartbeat = vi.fn();
     await internal.transitionToWatching();
-    expect(db.updateManyIndexRequests).toHaveBeenCalledWith({ status: 'processing' }, { status: 'pending' });
+    expect(db.updateManyIndexRequests).toHaveBeenCalledWith(
+      { status: 'processing' },
+      { status: 'pending' },
+      { refreshConnection: true },
+    );
   });
 });
 
@@ -457,5 +463,53 @@ describe('shutdown release failures', () => {
     await expect(watcher.stop()).rejects.toThrow('release unavailable');
     expect(db.disconnect).toHaveBeenCalledOnce();
     expect(db.releaseWriter).toHaveBeenCalledOnce();
+  });
+});
+
+describe('strict writer diagnosis', () => {
+  it('does not recover requests or start work when the promotion diagnostic fails', async () => {
+    const db = {
+      updateHeartbeat: vi.fn(async () => {}),
+      updateManyIndexRequests: vi.fn(async () => {}),
+      getWriterHeartbeat: vi.fn(async () => heartbeatFor('writer')),
+    };
+    const onUnsafe = vi.fn();
+    const instance = new WatcherProcess(createConfig(), {} as FileStorage, db as unknown as DBEngine,
+      async () => { throw new Error('invalid key'); }, onUnsafe);
+    const internal = internals(instance);
+    internal.writerState = 'claiming';
+    await internal.transitionToWatching();
+    expect(onUnsafe).toHaveBeenCalledOnce();
+    expect(db.updateManyIndexRequests).not.toHaveBeenCalled();
+    expect(instance.getStatus().writerState).not.toBe('watching');
+  });
+
+  it('waits for writer-promotion diagnosis to finish before shutdown completes', async () => {
+    let finishDiagnosis!: () => void;
+    const diagnosis = new Promise<void>(resolve => { finishDiagnosis = resolve; });
+    const db = {
+      updateHeartbeat: vi.fn(async () => {}),
+      getWriterHeartbeat: vi.fn(async () => heartbeatFor('writer')),
+      releaseWriter: vi.fn(async () => ({ success: true })),
+      disconnect: vi.fn(async () => {}),
+    };
+    const instance = new WatcherProcess(createConfig(), {} as FileStorage, db as unknown as DBEngine,
+      async () => diagnosis, vi.fn());
+    const internal = internals(instance);
+    internal.writerState = 'claiming';
+    internal.claimAttempted = true;
+    internal.coordination = internal.transitionToWatching();
+
+    let shutdownFinished = false;
+    const shutdown = instance.stop().then(() => { shutdownFinished = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(shutdownFinished).toBe(false);
+
+    finishDiagnosis();
+    await shutdown;
+    expect(shutdownFinished).toBe(true);
+    expect(db.releaseWriter).toHaveBeenCalledOnce();
+    expect(db.disconnect).toHaveBeenCalledOnce();
+    expect(instance.getStatus().writerState).not.toBe('watching');
   });
 });

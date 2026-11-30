@@ -1,5 +1,43 @@
 # @search-docs/server
 
+## 1.6.2
+
+### Patch Changes
+
+- c4e1082: Keep every LanceDB connection in sync with the latest table version (5s read consistency interval) and retry once after reopening the table when a read hits a file removed by cleanup, so non-writer processes no longer fail with `lance error: Not found` (#173).
+- Updated dependencies [c4e1082]
+  - @search-docs/db-engine@1.6.2
+
+## 1.6.1
+
+### Patch Changes
+
+- 6ce582d: Remove admission lock serialization from normal startup so concurrent MCP/server launches no longer time out or leave a stale `admission` lock that blocks every later startup (#180).
+- Updated dependencies [6ce582d]
+  - @search-docs/db-engine@1.6.1
+
+## 1.6.0
+
+### Minor Changes
+
+- 38c9e68: Add embedding model prefetch and configurable startup readiness timeouts, and clean up local embedding subprocesses on failures.
+
+### Patch Changes
+
+- 9b09509: Python 3.14 に対応し、torch ランタイムの選択時に必要な依存関係を利用できるようにします。
+- be9bf8e: Add read-only diagnostics for duplicate section trees and reduce redundant index requests.
+- 5f70f6f: Respect .gitignore during file watching and add the clearer respectGitignore setting while preserving compatibility with ignoreGitignore. Serialize indexing and deletion, reconcile missing documents at startup, and improve shutdown and recovery of indexing services.
+- Updated dependencies [9b09509]
+- Updated dependencies [38c9e68]
+- Updated dependencies [be9bf8e]
+- Updated dependencies [7ed5435]
+- Updated dependencies [5f70f6f]
+  - @search-docs/db-engine@1.6.0
+  - @search-docs/common@1.2.0
+  - @search-docs/config@1.1.0
+  - @search-docs/types@1.6.0
+  - @search-docs/storage@1.0.26
+
 ## 1.5.5
 
 ### Patch Changes

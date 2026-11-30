@@ -109,6 +109,41 @@ describe('FileDiscovery', () => {
       const files = await discovery.findFiles();
       expect(files).toContain('docs/guide.md');
     });
+
+    it('指定ディレクトリ配下の対象Markdownだけを検索できる', async () => {
+      const directory = path.join(TEST_DIR, 'dynamic');
+      await fs.mkdir(path.join(directory, 'nested', 'private'), { recursive: true });
+      await fs.writeFile(path.join(directory, 'guide.md'), '# Guide');
+      await fs.writeFile(path.join(directory, 'nested', 'private', 'doc.md'), '# Private');
+
+      const discovery = new FileDiscovery({
+        rootDir: TEST_DIR,
+        config: {
+          sources: ['dynamic/**/*.md'],
+          exclude: ['**/private/**'],
+          ignoreGitignore: false,
+          maxFileSize: 10 * 1024 * 1024,
+        },
+      });
+
+      const files = await discovery.findFilesUnder('dynamic');
+      expect(files).toContain('dynamic/guide.md');
+      expect(files).not.toContain('dynamic/nested/private/doc.md');
+    });
+
+    it('プロジェクトルート外のディレクトリは検索しない', async () => {
+      const discovery = new FileDiscovery({
+        rootDir: TEST_DIR,
+        config: {
+          sources: ['**/*.md'],
+          exclude: [],
+          ignoreGitignore: false,
+          maxFileSize: 10 * 1024 * 1024,
+        },
+      });
+
+      expect(await discovery.findFilesUnder('../outside')).toEqual([]);
+    });
   });
 
   describe('matchesPattern', () => {

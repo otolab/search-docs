@@ -28,6 +28,7 @@ export class FileWatcher extends EventEmitter {
   private acceptingEvents = false;
   private watchHealthy = false;
   private subscribedTargets: WatchTarget[] = [];
+  private directoryScans = new Map<string, Promise<void>>();
   private rootDir: string;
   private filesConfig: FilesConfig;
   private watcherConfig: WatcherConfig;
@@ -60,14 +61,24 @@ export class FileWatcher extends EventEmitter {
         return;
       }
 
+      const createdDirectories = new Set<string>();
       for (const event of events) {
         const eventType = this.convertEventType(event.type);
+
+        if (eventType === 'add' && this.isNewDeepDirectory(event.path)) {
+          createdDirectories.add(path.resolve(this.rootDir, event.path));
+          continue;
+        }
 
         if (!this.shouldProcessFile(event.path, eventType)) {
           continue;
         }
 
         this.handleFileEvent(eventType, event.path);
+      }
+
+      for (const directory of createdDirectories) {
+        this.scanNewDirectory(directory);
       }
     };
 
@@ -137,6 +148,48 @@ export class FileWatcher extends EventEmitter {
     return eventType === 'unlink'
       ? this.discovery.matchesPattern(relativePath)
       : !this.discovery.shouldIgnore(relativePath);
+  }
+
+  private isNewDeepDirectory(filePath: string): boolean {
+    const absolutePath = path.resolve(this.rootDir, filePath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(absolutePath);
+    } catch {
+      return false;
+    }
+    if (!stat.isDirectory()) return false;
+
+    return this.subscribedTargets.some(target => {
+      if (target.depth !== 'deep') return false;
+      const relative = path.relative(target.root, absolutePath);
+      return relative !== '' &&
+        !relative.startsWith(`..${path.sep}`) &&
+        relative !== '..' &&
+        !path.isAbsolute(relative);
+    });
+  }
+
+  private scanNewDirectory(directory: string): void {
+    if (this.directoryScans.has(directory)) return;
+
+    const scan = (async () => {
+      const relativeDirectory = path.relative(this.rootDir, directory);
+      const files = await this.discovery.findFilesUnder(relativeDirectory);
+      if (!this.acceptingEvents) return;
+
+      for (const filePath of files) {
+        if (this.covers(filePath)) {
+          this.handleFileEvent('add', path.resolve(this.rootDir, filePath));
+        }
+      }
+    })().catch(error => {
+      this.emit('error', error instanceof Error ? error : new Error(String(error)));
+    }).finally(() => {
+      this.directoryScans.delete(directory);
+    });
+
+    this.directoryScans.set(directory, scan);
   }
 
   private convertEventType(type: string): 'add' | 'change' | 'unlink' {
