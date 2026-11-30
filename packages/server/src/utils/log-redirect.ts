@@ -3,10 +3,12 @@
  */
 
 import * as path from 'path';
+import { spawnSync } from 'node:child_process';
 import { Console } from 'node:console';
 import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
+  readFileSync,
   readdirSync,
   statSync,
   unlinkSync,
@@ -182,7 +184,7 @@ function pruneInactiveProcessLogs(basePath: string): void {
   const extension = path.extname(basePath) || '.log';
   const baseName = path.basename(basePath, path.extname(basePath));
   const expression = new RegExp(
-    `^${escapeRegExp(baseName)}\\.(cli|mcp|server)\\.(\\d+)\\.\\d{8}T\\d{9}Z\\.[0-9a-f-]{36}${escapeRegExp(extension)}(?:\\.[1-3])?$`,
+    `^${escapeRegExp(baseName)}\\.(cli|mcp|server)\\.(\\d+)\\.(\\d{8}T\\d{9}Z)\\.[0-9a-f-]{36}${escapeRegExp(extension)}(?:\\.[1-3])?$`,
   );
 
   let entries: Dirent[];
@@ -193,7 +195,12 @@ function pruneInactiveProcessLogs(basePath: string): void {
     return;
   }
 
-  const groups = new Map<string, { pid: number; paths: string[]; modifiedAt: number }>();
+  const groups = new Map<string, {
+    pid: number;
+    startedAt: number;
+    paths: string[];
+    modifiedAt: number;
+  }>();
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const match = expression.exec(entry.name);
@@ -203,7 +210,9 @@ function pruneInactiveProcessLogs(basePath: string): void {
     const filePath = path.join(directory, entry.name);
     let group = groups.get(groupName);
     if (!group) {
-      group = { pid: Number(match[2]), paths: [], modifiedAt: 0 };
+      const startedAt = parseProcessLogTimestamp(match[3]);
+      if (startedAt === undefined) continue;
+      group = { pid: Number(match[2]), startedAt, paths: [], modifiedAt: 0 };
       groups.set(groupName, group);
     }
     group.paths.push(filePath);
@@ -214,8 +223,9 @@ function pruneInactiveProcessLogs(basePath: string): void {
     }
   }
 
+  const processStartTimes = new Map<number, number | undefined>();
   const inactive = [...groups.entries()]
-    .filter(([, group]) => !isProcessAlive(group.pid))
+    .filter(([, group]) => !isProcessLogFromLiveProcess(group.pid, group.startedAt, processStartTimes))
     .sort((left, right) => right[1].modifiedAt - left[1].modifiedAt);
 
   for (const [, group] of inactive.slice(MAX_RETAINED_INACTIVE_PROCESS_LOGS)) {
@@ -229,14 +239,86 @@ function pruneInactiveProcessLogs(basePath: string): void {
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+function isProcessLogFromLiveProcess(
+  pid: number,
+  logStartedAt: number,
+  processStartTimes: Map<number, number | undefined>,
+): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    // 権限不足など、生存を否定できない場合は安全側に倒す。
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    // EPERMでもPIDだけでは別プロセスへの再利用を見分けられないため、OSの開始時刻を調べる。
   }
+
+  let processStartedAt: number | undefined;
+  if (processStartTimes.has(pid)) {
+    processStartedAt = processStartTimes.get(pid);
+  } else {
+    processStartedAt = getProcessStartTime(pid);
+    processStartTimes.set(pid, processStartedAt);
+  }
+
+  // 開始時刻を取得できない場合は、稼働中のログを誤って消さないよう保持する。
+  // psの時刻は秒単位なので、同じ秒に見えるログも保守的に稼働中として扱う。
+  return processStartedAt === undefined || logStartedAt >= processStartedAt;
+}
+
+let linuxClockTicksPerSecond: number | null | undefined;
+
+function getProcessStartTime(pid: number): number | undefined {
+  if (process.platform === 'linux') return getLinuxProcessStartTime(pid);
+
+  const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C' },
+  });
+  if (result.error || result.status !== 0) return undefined;
+
+  const startedAt = Date.parse(result.stdout.trim());
+  return Number.isFinite(startedAt) ? startedAt : undefined;
+}
+
+function getLinuxProcessStartTime(pid: number): number | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // comm欄には空白や括弧も含まれうるため、最後の`)`以降をフィールドとして読む。
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    const startTicks = Number(fields[19]); // proc_pid_statの22番目のフィールド
+    const uptimeSeconds = Number(readFileSync('/proc/uptime', 'utf8').split(/\s+/)[0]);
+    const clockTicksPerSecond = getLinuxClockTicksPerSecond();
+    if (
+      !Number.isFinite(startTicks)
+      || !Number.isFinite(uptimeSeconds)
+      || clockTicksPerSecond === undefined
+    ) return undefined;
+
+    // /proc/uptimeは1/100秒精度なので余裕を引き、稼働中を誤って新しいPIDと判定しない。
+    return Date.now() - uptimeSeconds * 1000 + (startTicks / clockTicksPerSecond) * 1000 - 100;
+  } catch {
+    return undefined;
+  }
+}
+
+function getLinuxClockTicksPerSecond(): number | undefined {
+  if (linuxClockTicksPerSecond === undefined) {
+    const result = spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' });
+    const parsed = Number(result.stdout?.trim());
+    linuxClockTicksPerSecond = !result.error && result.status === 0 && parsed > 0
+      ? parsed
+      : null;
+  }
+  return linuxClockTicksPerSecond ?? undefined;
+}
+
+function parseProcessLogTimestamp(timestamp: string): number | undefined {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z$/.exec(timestamp);
+  if (!match) return undefined;
+
+  const startedAt = Date.parse(
+    `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}.${match[7]}Z`,
+  );
+  return Number.isFinite(startedAt) ? startedAt : undefined;
 }
 
 function escapeRegExp(value: string): string {

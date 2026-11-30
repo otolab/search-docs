@@ -138,7 +138,7 @@ docker run --rm -i \
 
 **注**: 以前の `SEARCH_DOCS_DOCKER_EMBEDDING_URL` 環境変数は廃止されました。`EmbeddingServerProcess`が自動検出するため不要です。
 
-非DockerのMCP・server・CLIは、プロセス別ファイルで現行1 MiB + 3世代を保持し、終了済みプロセスのログセットを次回起動時に整理します。Docker MCPの保持はlogging driverが担います。`json-file` を使う場合は各コンテナに `max-size` と `max-file` を指定してください。Docker daemonの標準設定や別driverの保持期間はこのアプリでは制御しません。
+非DockerのMCP・server・CLIは、プロセス別ファイルで現行1 MiB + 3世代を保持します。macOS/Linuxの通常環境では、次回起動時にOSのプロセス開始時刻を照合し、終了済みセットを新しい順に10セット残して整理します。このときの保持総数は「終了済み10セット＋現在稼働中のプロセス数」です。PIDが稼働中の場合はOSのプロセス開始時刻とログの起動時刻を照合し、PID再利用後に残ったログを区別します。OSから開始時刻を取得できない場合や時刻の精度上区別できない場合は誤削除を避けて保持するため、その条件では10セット上限を保証できません。Docker MCPの保持はlogging driverが担います。`json-file` を使う場合は各コンテナに `max-size` と `max-file` を指定してください。Docker daemonの標準設定や別driverの保持期間はこのアプリでは制御しません。
 
 ## Embeddingサーバ自動検出
 

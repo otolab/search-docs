@@ -314,7 +314,8 @@ describe('process-scoped log redirection', () => {
         await utimes(archivedPath, modified, modified);
       }
 
-      const liveLogPath = join(root, `server.mcp.${process.pid}.20260101T000000000Z.${randomUUID()}.log`);
+      const liveTimestamp = new Date().toISOString().replace(/[-:.]/g, '');
+      const liveLogPath = join(root, `server.mcp.${process.pid}.${liveTimestamp}.${randomUUID()}.log`);
       await writeFile(liveLogPath, 'live process');
       await writeFile(`${liveLogPath}.1`, 'live process archive');
 
@@ -333,6 +334,39 @@ describe('process-scoped log redirection', () => {
       for (const oldPath of oldProcessPaths.slice(4)) {
         await expect(readFile(oldPath, 'utf8')).resolves.toBeDefined();
       }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['when the PID is live again', 'reuse-pid'],
+    ['when the liveness check returns EPERM', 'reuse-pid-eperm'],
+  ])('prunes stale log sets left by a reused PID %s while preserving its live log', async (_label, mode) => {
+    const root = await mkdtemp(join(tmpdir(), 'process-log-reused-pid-'));
+    try {
+      const result = await runProcessLogFixture(join(root, 'server.log'), 'server', mode);
+      expect(result.code).toBe(0);
+
+      const names = (await readdir(root)).filter(name =>
+        name.startsWith('server.server.') && name.endsWith('.log'),
+      );
+      const currentLog = await Promise.all(names.map(async name => ({
+        name,
+        content: await readFile(join(root, name), 'utf8'),
+      }))).then(files => files.find(file => file.content.includes('search-docs process start')));
+      expect(currentLog).toBeDefined();
+
+      const pid = Number(currentLog!.content.match(/"pid":(\d+)/)?.[1]);
+      const staleNames = names.filter(name =>
+        name.startsWith(`server.server.${pid}.20000101T000000000Z.`),
+      );
+      expect(staleNames).toHaveLength(10);
+
+      const activeLog = await Promise.all(names.map(async name => ({
+        name,
+        content: await readFile(join(root, name), 'utf8'),
+      }))).then(files => files.find(file => file.content === 'active synthetic log'));
+      expect(activeLog).toBeDefined();
+      expect(activeLog!.name).toContain(`server.server.${pid}.`);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
