@@ -9,7 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Command } from 'commander';
 import { createRequire } from 'module';
 import * as path from 'path';
-import { setupLogRedirect, StrictSafetyError } from '@search-docs/server';
+import { setupLogRedirect, StrictSafetyError, writeLogRedirect } from '@search-docs/server';
 
 import { detectSystemState, createService, type SystemState, type ServiceInstances } from './state.js';
 import { ServerManager } from './server-manager.js';
@@ -36,30 +36,13 @@ import { registerResources } from './resources/index.js';
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
 const VERSION = packageJson.version;
-
-/**
- * デバッグモードの判定
- */
 const isDebugMode = process.env.DEBUG === '1' || process.env.NODE_ENV === 'development';
 
-/**
- * デバッグログ出力（デバッグモード時のみ）
- */
+/** 起動・状態判定の情報をプロセスログへ記録する */
 function debugLog(message: string): void {
-  if (isDebugMode) {
-    console.error(`[mcp-server] ${message}`);
-  }
-
-  // Always write to debug file for troubleshooting
-  try {
-    const debugFile = '/tmp/mcp-server-debug.log';
-    const timestamp = new Date().toISOString();
-    const logMessage = `[${timestamp}] [mcp-server] ${message}\n`;
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
-    require('fs').appendFileSync(debugFile, logMessage);
-  } catch {
-    // Ignore file write errors
-  }
+  const formattedMessage = `[mcp-server] ${message}`;
+  if (isDebugMode) console.error(formattedMessage);
+  else writeLogRedirect(formattedMessage);
 }
 
 /**
@@ -148,16 +131,22 @@ async function main() {
 
   // プロジェクトディレクトリを決定
   const cwd = projectDir || process.cwd();
+  const systemState = await detectSystemState(cwd);
+  const startedAt = new Date().toISOString();
 
-  // ログリダイレクト設定（console.log/error/warnをファイルに転送）
+  // プロセスごとのログへconsole.*とdebugLogを集約する。
   const logPath = process.env.SEARCH_DOCS_LOG_PATH
-    || path.join(cwd, '.search-docs', 'server.log');
-  setupLogRedirect(logPath);
+    || path.join(systemState.projectRoot, '.search-docs', 'server.log');
+  const actualLogPath = setupLogRedirect(logPath, {
+    role: 'mcp',
+    version: VERSION,
+    projectRoot: systemState.projectRoot,
+    startedAt,
+  });
 
+  console.log(`[mcp-server] Process log initialized: ${actualLogPath}`);
   debugLog(`Working directory: ${cwd}`);
 
-  // システム状態を判定
-  const systemState = await detectSystemState(cwd);
   const requestGate = new RequestGate();
   let serviceInstances: ServiceInstances | null = null;
 
@@ -265,5 +254,5 @@ async function main() {
 
 main().catch((error) => {
   console.error('[mcp-server] Server error:', error);
-  process.exit(1);
+  process.exitCode = 1;
 });

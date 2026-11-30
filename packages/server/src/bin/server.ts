@@ -106,10 +106,20 @@ export async function main(): Promise<void> {
     ensureStartupNotInterrupted();
     projectRootForCleanup = projectRoot;
 
-    // ログリダイレクト設定
-    const logPath = process.env.SEARCH_DOCS_LOG_PATH
+    const packageJsonPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8')) as { version: string };
+    const startedAt = new Date().toISOString();
+
+    // ログリダイレクト設定。環境変数は互換性のためベースパスとして受け付ける。
+    const logBasePath = process.env.SEARCH_DOCS_LOG_PATH
       || path.join(projectRoot, '.search-docs', 'server.log');
-    setupLogRedirect(logPath);
+    const logPath = setupLogRedirect(logBasePath, {
+      role: 'server',
+      version: packageJson.version,
+      projectRoot,
+      startedAt,
+    });
+    console.log(`Log file: ${logPath}`);
 
     console.log(`Loading config from: ${configPath || 'default config'}`);
 
@@ -187,18 +197,15 @@ export async function main(): Promise<void> {
     }
 
     // 2. PIDファイル作成
-    // バージョン情報を取得
-    const packageJsonPath = path.join(path.dirname(new URL(import.meta.url).pathname), '../../package.json');
-    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8')) as { version: string };
-
     const pidFileContent: PidFileContent = {
       pid: process.pid,
-      startedAt: new Date().toISOString(),
+      startedAt,
       projectRoot,
       projectName: config.project.name,
       host: config.server.host,
       port: config.server.port,
       configPath,
+      logPath,
       version: packageJson.version,
       nodeVersion: process.version,
     };

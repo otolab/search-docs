@@ -4,9 +4,9 @@
 
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { createWriteStream, type WriteStream } from 'fs';
-import { mkdir } from 'fs/promises';
+import { readFileSync } from 'fs';
 import { ConfigLoader } from '@search-docs/config';
+import { createProcessLogStream } from '@search-docs/server';
 import {
   EMBEDDING_READY_TIMEOUT_ENV,
   getEmbeddingReadyTimeoutMs,
@@ -46,8 +46,9 @@ export async function startServer(options: ServerStartOptions): Promise<void> {
     console.log('[DEBUG] executeServerStart options:', JSON.stringify(options, null, 2));
 
     // 0. ログストリームを早期に開く（エラーが起きても記録できるように）
-    let logStream: WriteStream | null = null;
+    let logStream: ReturnType<typeof createProcessLogStream>['stream'] | null = null;
     let logPath: string | null = null;
+    let launcherLogPath: string | null = null;
 
     const log = (message: string) => {
       const timestamp = new Date().toISOString();
@@ -76,12 +77,16 @@ export async function startServer(options: ServerStartOptions): Promise<void> {
       logPath = options.log || path.join(projectRoot, '.search-docs', 'server.log');
 
       // ログディレクトリを作成
-      const logDir = path.dirname(logPath);
-      await mkdir(logDir, { recursive: true });
-
-      // ログストリームを開く
-      logStream = createWriteStream(logPath, { flags: 'a' });
-      log(`Log file: ${logPath}`);
+      const cliPackagePath = fileURLToPath(new URL('../../../package.json', import.meta.url));
+      const cliPackage = JSON.parse(readFileSync(cliPackagePath, 'utf-8')) as { version: string };
+      const processLog = createProcessLogStream(logPath, {
+        role: 'cli',
+        version: cliPackage.version,
+        projectRoot,
+      });
+      logStream = processLog.stream;
+      launcherLogPath = processLog.logPath;
+      log(`Launcher log file: ${launcherLogPath}`);
 
       // 4. 既存プロセスチェック
       log('Checking for existing server...');
@@ -226,15 +231,15 @@ export async function startServer(options: ServerStartOptions): Promise<void> {
       log(`ERROR: ${errorMessage}`);
 
       // ログファイルの場所をユーザーに通知
-      if (logPath) {
-        console.error(`\nCheck log file for details: ${logPath}`);
+      if (launcherLogPath || logPath) {
+        console.error(`\nCheck launcher log file for details: ${launcherLogPath || logPath}`);
       }
 
       throw error;
     } finally {
       // ログストリームをクローズ
       if (logStream) {
-        logStream.end();
+        await new Promise<void>(resolve => logStream!.end(resolve));
       }
     }
 }

@@ -35,6 +35,8 @@ docker run --rm -i \
 
 → Embeddingサーバなし → ローカルモデルロード → 全部入りで動作
 
+MCP のプロセスログはコンテナ内の `/workspace/.search-docs/server.mcp.*.log` に出力されます。上記の `.search-docs` volume を使うとホスト側にも残ります。ログには PID・起動時刻・ランダムな instance ID が含まれるため、複数セッションもファイルごとに識別できます。保存先を変更する場合は `SEARCH_DOCS_LOG_PATH` をログのベースパスとして指定し、その親ディレクトリをホストへマウントしてください。
+
 ### 共有利用（ヘビーユーザー / 複数プロジェクト）
 
 #### オプション1: Docker Embeddingサーバ
@@ -110,11 +112,14 @@ docker run --rm -i \
 | 変数 | 説明 | デフォルト |
 |------|------|-----------|
 | `EMBEDDING_URL` | builtin の `indexing.embedding.url` がなければ使用するURL。設定時は選ばれたURLへの接続が必須 | - |
+| `SEARCH_DOCS_LOG_PATH` | MCP / サーバプロセスログのベースパス。実ファイル名には role とプロセス識別子が付く | `.search-docs/server.log` |
 | `EMBEDDING_MODEL` | Ollamaで使用するモデル名。Ollama利用時は必須 | - |
 | `EMBEDDING_SERVER_PORT` | Embeddingサーバポート | `24281` |
 | `EMBEDDING_RUNTIME` | standalone Embedding サーバのランタイム（`onnx` または `torch`） | `onnx` |
 
 **注**: 以前の `SEARCH_DOCS_DOCKER_EMBEDDING_URL` 環境変数は廃止されました。`EmbeddingServerProcess`が自動検出するため不要です。
+
+ログはプロセスごとに最大約 4 MiB（現行 1 MiB + 3世代）を保持し、次回起動時に終了済みの古いログセットを整理します。稼働中または生存状態を確定できないプロセスのログは削除されません。コンテナを削除する前にログを残したい場合は、保存先ディレクトリを volume としてマウントしてください。
 
 ## Embeddingサーバ自動検出
 

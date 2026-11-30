@@ -134,7 +134,10 @@ search-docs-server start --port 24280
 - デフォルト: バックグラウンド実行（v1.0.1以降）
 - `--foreground`: フォアグラウンド実行
 - プロセスIDファイル: `.search-docs/server.pid`
-- ログファイル: `.search-docs/server.log`
+- ログファイル: `.search-docs/server.server.<PID>.<起動時刻>.<instance ID>.log`
+- CLI 起動ログ: `.search-docs/server.cli.<PID>.<起動時刻>.<instance ID>.log`
+
+ログはプロセスごとに分かれ、先頭に起動形態・PID・バージョン・projectRoot を記録します。`--log` または `SEARCH_DOCS_LOG_PATH` を指定すると、指定したパスをベースに同じ形式のファイルを作ります。MCP サーバは `server.mcp.<PID>.<起動時刻>.<instance ID>.log` を使います。
 
 #### 4. Configuration Loader
 

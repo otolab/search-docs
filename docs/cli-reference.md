@@ -86,7 +86,7 @@ search-docs server start [options]
 | `--port <port>` | ポート番号 | 設定ファイルのポート |
 | `--foreground, -f` | フォアグラウンドで起動（開発時） | `false` |
 | `--ready-timeout <ms>` | Embedding readiness とサーバ起動確認の待ち時間 | 環境変数の値、または `600000` |
-| `--log <path>` | ログファイルのパス | なし |
+| `--log <path>` | サーバログのベースパス | なし |
 
 #### 使用例
 
@@ -109,6 +109,8 @@ search-docs server start --ready-timeout 900000
 # カスタム設定ファイルを使用（グローバルオプション）
 search-docs --config ./custom-config.json server start
 ```
+
+サーバプロセスのログは、既定では `.search-docs/server.server.<PID>.<起動時刻>.<instance ID>.log` に出力されます。`server start` コマンド自身の記録は `.search-docs/server.cli.<PID>.<起動時刻>.<instance ID>.log` に分かれます。`--log` を指定すると、そのパスをベースにプロセス別ファイル名を作ります。`server status` で実際のサーバログパスを確認できます。各ファイルは 1 MiB ごとにローテーションし、現行ファイルと3世代を保持します。
 
 #### 動作
 
