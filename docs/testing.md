@@ -4,7 +4,11 @@
 
 ## CI のテスト範囲
 
-`docker/Dockerfile.test` の `suite` target は、現行 `.github/workflows/ci.yml` の二つの job で使う依存導入・build・テストコマンドを対象にします。workflow に `working-directory` 指定はないため、以下はすべて repository root で実行します。root の `pnpm test` や `pnpm test:integration` と CI の実行内容は同一ではありません。
+`suite` のコマンド一覧は、Docker build context に含まれる `.github/workflows/ci.yml` と、そのworkflowが参照するtest sourceに対応させます。Dockerfile は `COPY . .` でbuild contextのtreeをimageへ入れるため、docsのコマンドだけ新しいmainを参照していても、古いcheckoutからbuildすると必要なsourceは補われません。
+
+このPRでは、同期前のhead `d5d8549` は現行base `cb2446f` より古く、追加されたCI commandとtest sourceを含んでいませんでした。そのhead単体のbuild contextでは、この節の全suite手順は成立しません。現行baseを通常mergeした後のPR branchにはworkflowとtest sourceの両方が含まれます。この同期後のPR tree、または同じ内容を含むPR merge treeを、PRのsuiteを確認するbuild contextとして使ってください。PR merge後は、対象のCI workflowとtest sourceを含むmain checkoutからbuildします。
+
+作業前に `git rev-parse HEAD` と `git status --short` を記録し、実際にbuildするcheckoutに下記のworkflowとtest sourceがあることを確認してください。workflowに `working-directory` 指定はないため、以下のcommand groupはすべてrepository rootで実行します。rootの `pnpm test` や `pnpm test:integration` とCIの実行内容は同一ではありません。
 
 | CI job | image build で行う準備 | この手順で実行するCI test group |
 |---|---|---|
