@@ -32,14 +32,16 @@ Layer 1: @parcel/watcher subscription
   deep root: 再帰監視（COMMON_IGNORES + exclude のみ）
   shallow root: 直下ファイルのみ（全サブディレクトリを ignore）
     ↓
-Layer 2: shouldProcessFile（精密フィルタ）
-  sources パターンの minimatch + .md 拡張子チェック
+Layer 2: イベント種別ごとの処理
+  Markdownファイル → sources / .gitignore を確認
+  deep root内の新規ディレクトリ → 配下を部分走査
     ↓
   FileChangeEvent発火
     ↓
-  SearchDocsServer
-    ├─ add/change → markDirty()
-    └─ unlink → deleteDocument()
+  WatcherProcess
+    ├─ add/change → FileStorage保存 + IndexRequest作成
+    └─ unlink → section削除 + FileStorage削除
+  IndexWorker → Markdown分割・埋め込み → LanceDB
 ```
 
 ### 実装ファイル
@@ -50,28 +52,44 @@ Layer 2: shouldProcessFile（精密フィルタ）
 
 ```typescript
 export class FileWatcher extends EventEmitter {
-  private subscription: watcher.AsyncSubscription | null = null;
-  private debounceTimers = new Map<string, NodeJS.Timeout>();
+  private subscriptions: watcher.AsyncSubscription[] = [];
+  private subscribedTargets: WatchTarget[] = [];
+  private directoryScans = new Map<string, Promise<void>>();
 
   async start(): Promise<void> {
-    const ignorePatterns = this.buildIgnorePatterns();
-
-    this.subscription = await watcher.subscribe(
-      this.rootDir,
-      (err, events) => {
-        for (const event of events) {
-          const eventType = this.convertEventType(event.type);
-          if (this.shouldProcessFile(event.path)) {
-            this.handleFileEvent(eventType, event.path);
-          }
+    await this.discovery.loadGitignore();
+    const targets = await buildWatchTargets(this.rootDir, this.filesConfig);
+    const callback = (err, events) => {
+      const createdDirectories = new Set<string>();
+      for (const event of events) {
+        const eventType = this.convertEventType(event.type);
+        if (eventType === 'add' && this.isNewDeepDirectory(event.path)) {
+          createdDirectories.add(path.resolve(this.rootDir, event.path));
+          continue;
         }
-      },
-      { ignore: ignorePatterns }
-    );
+        if (this.shouldProcessFile(event.path, eventType)) {
+          this.handleFileEvent(eventType, event.path);
+        }
+      }
+      for (const directory of createdDirectories) {
+        this.scanNewDirectory(directory);
+      }
+    };
+
+    for (const target of targets) {
+      this.subscriptions.push(await watcher.subscribe(
+        target.root,
+        callback,
+        { ignore: [...target.ignorePatterns, ...target.ignorePaths] },
+      ));
+      this.subscribedTargets.push(target);
+    }
   }
 
   async stop(): Promise<void> {
-    await this.subscription?.unsubscribe();
+    for (const subscription of this.subscriptions) {
+      await subscription.unsubscribe();
+    }
   }
 }
 ```
@@ -182,16 +200,24 @@ Layer 1: subscription のignoreパターンでフィルタリング
   - deep: COMMON_IGNORES + exclude のみ
   - shallow: COMMON_IGNORES + exclude + 全サブディレクトリ
   ↓
-Layer 2: shouldProcessFile() (sources パターン・拡張子チェック)
+Layer 2: Markdownファイルの sources / .gitignore 判定
   ↓
 デバウンス（300ms）
   ↓
 'change'イベント発火
   ↓
-SearchDocsServer.markDirty(path)
+WatcherProcess が FileStorage に保存し IndexRequest を作成
   ↓
-IndexWorkerがバックグラウンドで再インデックス
+IndexWorker がバックグラウンドで分割・埋め込みを行い LanceDB を更新
 ```
+
+### deep target 内に新しいディレクトリができた場合
+
+Linux ARM64 の調査では、親ディレクトリの通知が届く一方で子 Markdown の通知が欠ける試行を観測しました。新しいディレクトリへの watch 登録との競合は `@parcel/watcher` v2.5.6 の処理順序と整合する有力な説明ですが、今回 watch 登録時刻は計測しておらず、因果関係は確定していません。deep target に対するディレクトリ作成通知を受け取ったときは、作成されたディレクトリ配下を一度だけ部分走査し、見つかった Markdown を通常の `add` イベント経路へ渡します。
+
+部分走査も既存の `FileDiscovery` 判定を通るため、`sources`、`exclude`、設定で有効な `.gitignore` が適用されます。以降は通常のデバウンス、`WatcherProcess` による FileStorage 保存と IndexRequest 作成、IndexWorker による LanceDB 索引化を行います。
+
+適用範囲は、deep target 内でディレクトリ作成通知自体を受け取れた場合です。浅い監視対象はサブディレクトリを監視範囲に含めません。また、ディレクトリ通知そのものが失われた場合や、通常の起動時走査が完了した後に通知のない場所へファイルが作られた場合を定期的に再走査する仕組みではありません。
 
 ### ファイル削除時
 
@@ -206,7 +232,7 @@ Layer 1 → Layer 2 フィルタリング（同上）
   ↓
 'change'イベント発火（type: 'unlink'）
   ↓
-SearchDocsServer.deleteDocument(path)
+WatcherProcess が LanceDB の section と FileStorage の文書を削除
 ```
 
 ## パフォーマンス特性
@@ -243,16 +269,10 @@ SearchDocsServer.deleteDocument(path)
 
 **テストファイル**:
 - `packages/server/src/discovery/__tests__/file-watcher.test.ts`
+- `packages/server/src/discovery/__tests__/new-directory-recovery.test.ts`
 - `packages/server/src/discovery/__tests__/watch-targets.test.ts`
 
-**テストケース（file-watcher.test.ts）**（全7テスト）:
-- ✅ ファイル追加を検出できる
-- ✅ ファイル変更を検出できる
-- ✅ ファイル削除を検出できる
-- ✅ 除外パターンのファイルは検出しない
-- ✅ デバウンスが機能する
-- ✅ サブディレクトリのファイルも検出できる
-- ✅ 停止後はイベントを検出しない
+新規ディレクトリ回復テストでは、Parcel watcher からディレクトリ作成通知だけを注入し、既に存在する子 Markdown の通知を意図的に省きます。FileWatcher が対象ファイルを `add` として回収すること、さらに実サービス経路で FileStorage 保存と LanceDB section 作成まで進むことを確認します。`sources`、`exclude`、`.gitignore` の除外も確認します。このテストは `pnpm --filter @search-docs/server test:unit` で実行されます。
 
 **テストケース（watch-targets.test.ts）**:
 - ✅ パターン解析（analyzePattern）: deep/shallow判定、globプレフィックス抽出、特殊ケースを網羅
