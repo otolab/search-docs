@@ -4,14 +4,23 @@
 
 ## CI のテスト範囲
 
-`docker/Dockerfile.test` の `suite` target は、`.github/workflows/ci.yml` の二つの job で使う依存導入・build・テストコマンドを対象にします。root の `pnpm test` と CI の実行内容は同一ではありません。
+`docker/Dockerfile.test` の `suite` target は、現行 `.github/workflows/ci.yml` の二つの job で使う依存導入・build・テストコマンドを対象にします。workflow に `working-directory` 指定はないため、以下はすべて repository root で実行します。root の `pnpm test` や `pnpm test:integration` と CI の実行内容は同一ではありません。
 
-| CI job | image build で行う準備 | container 内で手動実行するコマンド |
+| CI job | image build で行う準備 | この手順で実行するCI test group |
 |---|---|---|
-| `build-and-test` | `pnpm install --frozen-lockfile`、`uv sync --project packages/db-engine`、`pnpm build` | 下記の「build-and-test」コマンド群 |
-| `heartbeat-integration` | 同じ依存導入と build | 下記の「heartbeat-integration」コマンド群 |
+| `build-and-test` | `pnpm install --frozen-lockfile`、`uv sync --project packages/db-engine`、`pnpm build` | lint / unit、CLI interruption・lifecycle、DB maintenance、force repair、MCP maintenance |
+| `heartbeat-integration` | 同じ依存導入と build | heartbeat timezone、LanceDB read consistency、heartbeat integration、OpenAI-compatible Python / integration |
 
-CI workflow がサービス container や秘密情報を設定している箇所はありません。確認した integration test はローカル server を使っていますが、全テストが外部通信なしで動くことを実行確認したわけではありません。container 内から外部へ通信できない設定で失敗した場合、ネットワークを有効にする前に失敗箇所と必要な endpoint を確認してください。秘密情報や外部 endpoint が必要と判明したテストは image に含めず、別途 opt-in の実行方法を判断します。
+CI workflow に `services`、job / step の `env`、credential の設定はありません。CLI interruption / lifecycle regression tests は一時ディレクトリ内でfake `uv` と子processを使い、loopback serverを起動します。force repair と LanceDB read consistency tests は一時的なローカルDBを使い、read consistency test は別processを起動します。これらの追加対象は、静的に見た範囲では外部 endpoint やcredentialを使いません。ほかのintegration testも含め、workflowの記述だけでは全コマンドがofflineで成功するとは断定できません。`--network none` で失敗した場合は、networkを有効にする前に失敗箇所と必要endpointを確認してください。
+
+| CI test group | 手動再現先 | network / credential |
+|---|---|---|
+| lint、unit、DB maintenance、MCP maintenance | 新しい `build-and-test` container | workflowにservice・credential・endpoint設定なし。各test内部の外部通信有無とoffline実行は未確認 |
+| CLI interruption / lifecycle regression | 新しい `build-and-test` container | test sourceはfake `uv` とloopback serverを使う。外部endpoint・credentialなし |
+| force repair | 新しい `build-and-test` container | test sourceは一時ローカルDBを使う。外部endpoint・credentialなし |
+| heartbeat timezone / duplicate diagnostics | 新しい `heartbeat-integration` container | workflowにservice・credential・endpoint設定なし。offline実行は未確認 |
+| LanceDB read consistency | 新しい `heartbeat-integration` container | test sourceは一時ローカルDBと別processを使う。外部endpoint・credentialなし |
+| heartbeat integration、OpenAI-compatible Python / integration | 新しい `heartbeat-integration` container | workflowにservice・credential・endpoint設定なし。test内の通信とoffline実行は未確認 |
 
 CI の二つの job は独立しています。状態を混ぜないため、同じ `suite` image を使っても job ごとに新しい container を起動してください。
 
@@ -34,12 +43,15 @@ docker run --rm --init -it --platform linux/arm64 --network none \
   --entrypoint bash search-docs-test:suite
 ```
 
-container 内で `build-and-test` job のテストを実行します。
+container 内で `build-and-test` job の全 test command を実行します。
 
 ```bash
 pnpm lint
 pnpm test:unit
+python3 packages/cli/scripts/test-embedding-interruption.py
+python3 packages/cli/scripts/test-embedding-lifecycle.py
 pnpm --filter @search-docs/db-engine exec vitest run --config vitest.config.maintenance.ts
+uv run --project packages/db-engine python -m unittest packages/db-engine/src/python/__tests__/test_force_repair.py
 pnpm --filter @search-docs/mcp-server exec vitest run --config vitest.config.maintenance.ts
 ```
 
@@ -49,13 +61,16 @@ container を終了し、新しい container を起動して `heartbeat-integrat
 uv run --project packages/db-engine python -m pytest \
   packages/db-engine/src/python/__tests__/test_heartbeat_timezone.py \
   packages/db-engine/src/python/__tests__/test_duplicate_diagnostics.py -q
+uv run --project packages/db-engine python -m pytest \
+  packages/db-engine/src/python/__tests__/test_lancedb_utils.py \
+  packages/db-engine/src/python/__tests__/test_lancedb_stale_snapshot.py -q
 pnpm --filter @search-docs/server test:heartbeat-integration
 PYTHONPATH=packages/db-engine/src/python uv run --project packages/db-engine \
   python -m pytest packages/db-engine/src/python/__tests__/test_openai_embedding.py -q
 pnpm --filter @search-docs/server exec vitest run --config vitest.config.embedding-integration.ts
 ```
 
-`pnpm build` は image build 内で実行済みです。root の `pnpm test` は workflow のコマンド列ではないため、このガイドでは CI suite として扱いません。CI workflow が将来変わった場合は、このガイドと Dockerfile の対応も見直してください。
+`pnpm build` は image build 内で実行済みです。CI の各 test group と手動再現先の対応は上表のとおりです。root の `pnpm test` と `pnpm test:integration` は workflow のコマンド列ではないため、このガイドではCI suiteの代わりに扱いません。CI workflow が将来変わった場合は、このガイドと Dockerfile の対応も見直してください。
 
 container は `--rm` で終了時に破棄されますが、image と Docker build cache は残ります。suite image を不要になった後で削除する場合は、名前を指定して実行します。
 
