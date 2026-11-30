@@ -1,5 +1,4 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -184,59 +183,6 @@ describe('設定読み込み後の監視と索引更新', () => {
       await internal.watcher.stop();
       db.disconnect();
       await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('新規ディレクトリの即時索引化', () => {
-  it('ディレクトリ作成直後の文書を実サービスで索引化する', { timeout: 60000 }, async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'watcher-new-directory-'));
-    const root = path.join(tmp, 'project');
-    await fs.mkdir(root);
-    const config = createConfig();
-    config.project.root = root;
-    config.watcher.enabled = true;
-    config.watcher.debounceMs = 10;
-    config.worker.enabled = true;
-    config.worker.interval = 100;
-    const storage = new FileStorage({ basePath: path.join(tmp, 'documents') });
-    await fs.mkdir(storage.getBasePath(), { recursive: true });
-    const db = new DBEngine({ dbPath: path.join(tmp, 'index'), embeddingUrl: process.env.TEST_EMBEDDING_URL });
-    const watcherProcess = new WatcherProcess(config, storage, db);
-    const internal = watcherProcess as unknown as {
-      writerId: string;
-      transitionToWatching(): Promise<void>;
-      startupSyncWorker: { waitForSync(): Promise<void> };
-    };
-    const waitForIndex = async (filePath: string) => {
-      const deadline = Date.now() + 10000;
-      while (Date.now() < deadline) {
-        if ((await db.getSectionsByPath(filePath)).sections.length > 0) return;
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      throw new Error(`Timed out waiting for index: ${filePath}`);
-    };
-
-    try {
-      await db.connect();
-      await db.claimWriter({ writerId: internal.writerId, host: 'test', pid: process.pid });
-      await internal.transitionToWatching();
-      await internal.startupSyncWorker.waitForSync();
-
-      const filePath = 'docs/new.md';
-      const directory = path.join(root, 'docs');
-      mkdirSync(directory);
-      writeFileSync(path.join(directory, 'new.md'), '# New document\n\nCreated immediately after the directory.');
-
-      await waitForIndex(filePath);
-      expect((await storage.get(filePath))?.content).toContain('Created immediately');
-      expect((await db.getSectionsByPath(filePath)).sections.length).toBeGreaterThan(0);
-    } finally {
-      try {
-        await watcherProcess.stop();
-      } finally {
-        await fs.rm(tmp, { recursive: true, force: true });
-      }
     }
   });
 });

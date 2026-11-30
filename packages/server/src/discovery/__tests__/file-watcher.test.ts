@@ -367,7 +367,7 @@ describe('FileWatcher', () => {
     expect(events[0].path).toBe('docs/test.md');
   });
 
-  it('新しいディレクトリ直後に作られた文書も検出できる', { timeout: 15000 }, async () => {
+  it('実 watcher で新しいディレクトリ直後の文書を連続検出する（補助）', { timeout: 15000 }, async () => {
     const events: FileChangeEvent[] = [];
     const errors: Error[] = [];
     watcher = new FileWatcher({
