@@ -2,6 +2,18 @@
 
 Issue #183 の現行挙動を、専用の一時ディレクトリと実プロセスで確かめるための調査用 harness です。製品コードや Issue #180 の受け入れ条件は変更しません。試験結果は現行方式の採用承認を意味しません。
 
+## 親 Issue #180 の受け入れ条件との対応
+
+2026-11-30 時点で #180 は CLOSED、#183 は OPEN。CLOSED は受け入れ条件を満たした証拠として扱わず、本文の3条件も変更しません。以下は記録済みの実測と文書の範囲を個別に照合したものです。
+
+| #180 の受け入れ条件 | 状態 | 実証・記載済みの範囲 | 未達・限界 |
+|---|---|---|---|
+| 同じ project の MCP を5本以上同時に起動し、30秒以内にすべて接続する | **実証（限定条件）** | [`parallel-mcp-startup.test.ts`](../../../packages/mcp-server/src/maintenance/__tests__/parallel-mcp-startup.test.ts) は5 client の接続に30秒上限を置き、記録済み run は5.082秒（過去 run は5.364秒）。 | この試験では `worker.enabled=false` / `watcher.enabled=false`。接続時間の条件は示すが writer readiness や子プロセス停止まで実証しない。今回この試験は再実行していない。 |
+| 起動途中の process を SIGKILL しても後続起動が失敗しない | **部分実証** | 同テストは5本の既存 shared 利用がある状態で追加 MCP を起動し、外部 fake embedding endpoint の health probe 中に SIGKILL。その後、同じ identity の MCP 接続に成功した。これは DB 初期化より前の一つの停止点。 | DB 初期化・構造変更の各停止点、child 起動後、LanceDB API 内、全 crash point 後の正常再起動を網羅していない。別 harness の table 作成後 crash は部分 DB に対する診断・拒否の観測であり、この条件全体の達成証拠ではない。 |
+| lock の種類、取得する mode、保護対象を文書化する | **部分（中核は記載済み）** | [`state-model.md`](../../../docs/state-model.md) の表は `gate` / `users` / `exclusive` / `incomplete` の作成・取得主体、保護対象、残存時の拒否動作を記載。[`user-guide.md`](../../../docs/user-guide.md) は全利用 process・child の停止確認、storage の特定、共有登録を手で除去し得る条件、`index recreate --confirm-isolated` を記載。 | stale `gate` / `exclusive` から安全に入る recovery 手順は未確定。backup restore 後に `incomplete` を解除する条件もなく、backup を戻すだけでは解除されない。既存ガイドを「手順がない」と一括して扱わず、この不足に限って記す。 |
+
+「部分」は、提案中の設計が未承認であることと、#180 の条件が未達であることを区別するための判定です。新 lock・永続状態等の候補は採用済み仕様ではありません。#180 の受け入れ条件を別 Issue に移す承認もないため、未達・不足は #183 に残します。
+
 ## 実行環境
 
 - macOS または Linux の単一ホスト
