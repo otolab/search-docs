@@ -7,7 +7,6 @@ import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   readdirSync,
-  renameSync,
   statSync,
   unlinkSync,
   type Dirent,
