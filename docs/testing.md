@@ -194,6 +194,14 @@ docker run --rm --init -it \
   search-docs-test:issue164 bash
 ```
 
+通常は `--rm` を付けて、container 終了時に破棄します。embedding server のログは container 内の `/tmp/.search-docs/embedding.log` にあります。container が動いている間（通常 stop の後も対話 shell が動いている間を含む）は、host の別 terminal から次のように読めます。
+
+```bash
+docker exec <container-name> cat /tmp/.search-docs/embedding.log
+```
+
+`<container-name>` には起動時に指定した `RUN_NAME` を使います。通常 stop 後のログを確認したら対話 shell を終了してください。container 終了後にもログを取り出す必要がある場合に限り、起動時の `docker run` から `--rm` を外します。停止済み container に `docker exec` は使えないため、その場合は `docker cp <container-name>:/tmp/.search-docs/embedding.log <host-path>` で取り出します。`/results` は測定記録用の一時ディレクトリで、embedding server log のために恒久的な host bind mount や host HOME は追加しません。
+
 `docker run` の shell 内では最初に、Hugging Face Hub が実際に解決する token がないことを確認します。`HF_HOME` と `HF_TOKEN_PATH` がそれぞれ `/tmp/hf-home` と `/tmp/hf-home/token` でない場合、または `get_token()` が `None` 以外を返した場合は実験を開始せず中止します。
 
 ```bash
@@ -305,18 +313,15 @@ START_STATUS=$?
 set -e
 date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$RUN_DIR/start-invocation-end.time"
 printf '%s\n' "$START_STATUS" > "$RUN_DIR/start-exit-status"
-if [ -f "$HOME/.search-docs/embedding.log" ]; then
-  cp "$HOME/.search-docs/embedding.log" "$RUN_DIR/embedding-after-start.log"
-fi
 if [ "$START_STATUS" -ne 0 ]; then
-  echo "Start failed; preserve logs and abort this cycle." >&2
+  echo "Start failed; inspect the server log with docker exec, preserve available evidence, and abort this cycle." >&2
   exit "$START_STATUS"
 fi
 cp "$HOME/.search-docs/embedding.pid" "$RUN_DIR/embedding.pid"
 snapshot after-readiness
 ```
 
-start が非 zero で終わった場合、readiness timeout の場合、外部通信が発生した場合は追加操作へ進まず、残った log を保存して cycle を中止します。正常起動後は PID file の PID に加えて全 process list を保存し、PID / PPID / PGID / start-time を対応付けます。snapshot の出力で起動前後を比較してください。
+start が非 zero で終わった場合、readiness timeout の場合、外部通信が発生した場合は追加操作へ進まず cycle を中止します。server log は container が動いている間に `docker exec <container-name> cat /tmp/.search-docs/embedding.log` で確認します。container 終了後にも必要なら、起動時に `--rm` を外してください。正常起動後は PID file の PID に加えて全 process list を保存し、PID / PPID / PGID / start-time を対応付けます。snapshot の出力で起動前後を比較してください。
 
 ```bash
 snapshot before-inference
@@ -324,7 +329,7 @@ snapshot before-inference
 
 `/proc/sysvipc/sem` は System V semaphore のみを示し、`/dev/shm` は container namespace から見える POSIX shared-memory entry の一部です。FD / `lsof` は観測時点で生存し、参照権限のある process に限られます。これらの値だけでは、警告で言及された全資源、警告前後に短時間だけ存在した資源、kernel 内部の状態を網羅できません。
 
-推論は同じ container 内から実行し、status と vector dimension だけを保存します。失敗時は status と server log を保存して cycle を中止します。container の終了による cleanup は通常 stop と区別して記録します。
+推論は同じ container 内から実行し、status と vector dimension だけを保存します。失敗時は status を保存し、server log は `docker exec` で確認して cycle を中止します。container 終了後にも log が必要な場合は、起動時に `--rm` を外しておきます。container の終了による cleanup は通常 stop と区別して記録します。
 
 ```bash
 set +e
@@ -352,9 +357,8 @@ PY
 INFERENCE_STATUS=$?
 set -e
 printf '%s\n' "$INFERENCE_STATUS" > "$RUN_DIR/inference-exit-status"
-cp "$HOME/.search-docs/embedding.log" "$RUN_DIR/embedding-after-inference.log"
 if [ "$INFERENCE_STATUS" -ne 0 ]; then
-  echo "Inference failed; preserve logs and abort this cycle." >&2
+  echo "Inference failed; inspect the server log with docker exec, preserve available evidence, and abort this cycle." >&2
   exit "$INFERENCE_STATUS"
 fi
 ```
@@ -373,9 +377,8 @@ STOP_END_MONOTONIC="$(python3 -c 'import time; print(time.monotonic())')"
 date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$RUN_DIR/stop-invocation-end.time"
 printf '%s\n' "$STOP_END_MONOTONIC" > "$RUN_DIR/stop-end-monotonic"
 printf '%s\n' "$STOP_STATUS" > "$RUN_DIR/stop-exit-status"
-cp "$HOME/.search-docs/embedding.log" "$RUN_DIR/embedding-after-stop.log"
 if [ "$STOP_STATUS" -ne 0 ]; then
-  echo "Stop failed; preserve logs and abort. Do not signal a PID directly." >&2
+  echo "Stop failed; inspect the server log with docker exec and abort. Do not signal a PID directly." >&2
   exit "$STOP_STATUS"
 fi
 snapshot post-stop-invocation
@@ -416,7 +419,7 @@ stop invocation 完了後を時刻 0 とし、snapshot の採取時間が経過�
 
 `docker run --rm` のため、対話 shell を終了すると test container は破棄され、container 内の残存 process もその namespace とともに終了します。結果は `/results` の host directory に残ります。shell が応答しない場合に限り、別 terminal から host 側の `$RESULTS/container-name.txt` に記録した container 名を指定して `docker stop --time 10 <container-name>` を使い、その container-level cleanup を通常 stop の結果と分けて記録します。`docker stop` は通常 CLI stop の代替測定ではありません。
 
-最初の cycle を含め全体で最大 40 分を目安とし、readiness 待ち、推論、停止後 60 秒観測、異常時のログ保存と container cleanup を時間内に含めます。収まらない場合は途中で切り上げ、観測できた範囲を記録します。1 cycle では短時間の経路と観測可能性しか分かりません。警告が出ないことや測定値が増えないことから、一般的な安全性・資源漏れの不存在・長期運用上の影響なしを結論しません。#165 の uv 残存は別件として、この結果と結びつけません。
+最初の cycle を含め全体で最大 40 分を目安とし、readiness 待ち、推論、停止後 60 秒観測、異常時の `docker exec` によるログ確認（必要なら `--rm` を外した container からの取り出し）と cleanup を時間内に含めます。収まらない場合は途中で切り上げ、観測できた範囲を記録します。1 cycle では短時間の経路と観測可能性しか分かりません。警告が出ないことや測定値が増えないことから、一般的な安全性・資源漏れの不存在・長期運用上の影響なしを結論しません。#165 の uv 残存は別件として、この結果と結びつけません。
 
 ## 再現性と既知の制約
 
