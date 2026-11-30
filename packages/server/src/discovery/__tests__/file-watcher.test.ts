@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FileWatcher, type FileChangeEvent } from '../file-watcher.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
@@ -354,8 +355,6 @@ describe('FileWatcher', () => {
     // サブディレクトリ作成
     const subDir = path.join(tmpDir, 'docs');
     await fs.mkdir(subDir);
-    // Linux のネイティブ watcher が新しいディレクトリの監視を追加する時間を確保する。
-    await wait(500);
 
     const testFile = path.join(subDir, 'test.md');
     await fs.writeFile(testFile, '# Test');
@@ -366,6 +365,40 @@ describe('FileWatcher', () => {
     expect(events).toHaveLength(1);
     expect(['add', 'change']).toContain(events[0].type);
     expect(events[0].path).toBe('docs/test.md');
+  });
+
+  it('新しいディレクトリ直後に作られた文書も検出できる', { timeout: 15000 }, async () => {
+    const events: FileChangeEvent[] = [];
+    const errors: Error[] = [];
+    watcher = new FileWatcher({
+      rootDir: tmpDir,
+      filesConfig: {
+        sources: ['**/*.md'],
+        exclude: [],
+        ignoreGitignore: false,
+        maxFileSize: 10 * 1024 * 1024,
+      },
+      watcherConfig: {
+        enabled: true,
+        debounceMs: 10,
+        awaitWriteFinishMs: 50,
+      },
+    });
+    watcher.on('change', event => events.push(event));
+    watcher.on('error', error => errors.push(error));
+
+    await watcher.start();
+    const expectedPaths = Array.from({ length: 50 }, (_, index) => `new-${index}/document.md`);
+    for (let index = 0; index < expectedPaths.length; index++) {
+      const directory = path.join(tmpDir, `new-${index}`);
+      mkdirSync(directory);
+      writeFileSync(path.join(directory, 'document.md'), `# Document ${index}`);
+    }
+
+    await vi.waitFor(() => {
+      expect(new Set(events.map(event => event.path))).toEqual(new Set(expectedPaths));
+    }, { timeout: 10000, interval: 20 });
+    expect(errors).toEqual([]);
   });
 
   it('停止後はイベントを検出しない', async () => {
