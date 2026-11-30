@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:latest
+
+FROM ${UV_IMAGE} AS uv-bin
+
+FROM ${NODE_IMAGE} AS node-deps
+WORKDIR /workspace
+RUN corepack enable && corepack prepare pnpm@9.14.4 --activate
+COPY . .
+RUN pnpm install --frozen-lockfile
+
+FROM node-deps AS test-base
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      bash \
+      iproute2 \
+      lsof \
+      procps \
+      python3 \
+      python-is-python3 \
+      python3-venv \
+      util-linux \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=uv-bin /uv /usr/local/bin/uv
+ENV HOME=/tmp \
+    UV_CACHE_DIR=/tmp/uv-cache \
+    XDG_CACHE_HOME=/tmp/xdg-cache \
+    PYTHONUNBUFFERED=1
+WORKDIR /workspace
+CMD ["bash"]
+
+FROM test-base AS suite
+# CI runs this command without a committed uv.lock. Any resolution/lock generated
+# by uv therefore remains inside this disposable image.
+RUN uv sync --project packages/db-engine
+RUN pnpm build
+CMD ["bash"]
+
+FROM test-base AS issue164
+# The CLI later uses `uv --project ... run --extra torch` through its normal path.
+RUN uv python install 3.12.16 \
+    && uv sync --project packages/db-engine --python 3.12.16 --extra torch
+RUN pnpm build
+ENV UV_PYTHON=3.12.16 \
+    UV_OFFLINE=1 \
+    HF_HOME=/artifacts/huggingface \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+CMD ["bash"]

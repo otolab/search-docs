@@ -160,6 +160,13 @@ Docker構成ガイド
 
 ### 開発者向けドキュメント
 
+#### [testing.md](./testing.md)
+手動で起動する Docker ベースのローカルテスト環境
+
+- CI workflow の実行コマンドに沿った `suite` target
+- Issue #164 用の任意 Linux CLI / torch 観測 target
+- 依存・モデルの再現性と観測上の制約
+
 #### [release-process.md](./release-process.md)
 リリースプロセスの完全ガイド
 
