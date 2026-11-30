@@ -83,7 +83,7 @@ docker build --platform linux/arm64 \
 
 build 前には `git rev-parse HEAD` と `git status --short` を記録します。各 image / cycle の manifest には、Linux architecture、Node / pnpm / Python / uv version、image ID と確認できた base digest、image 内で生成された `packages/db-engine/uv.lock`、Issue profile の torch / sentence-transformers 解決 version、model revision と model file hash、実行コマンド・status・警告全文を記録してください。digest や version が取得記録から確定できなければ、その項目は未確認と残します。
 
-実験では、`cl-nagoya/ruri-v3-30m` だけを含み、token を持たない Hugging Face Hub cache を使います。利用者の Hugging Face HOME や親ディレクトリは mount しません。CLI は `process.env` を `uv` に引き継ぎ、Python の `snapshot_download(repo_id=...)` は `cache_dir` を指定せず `HF_HUB_CACHE` を参照します。そのため container では `HF_HOME=/tmp/hf-home`、`HF_HUB_CACHE=/artifacts/hf-hub-cache` とし、host からは標準 cache layout の `hub/models--cl-nagoya--ruri-v3-30m` に相当する repo cache directory だけを read-only で渡します。token は mount 範囲にも含まれず、container 内の別 HOME にも渡しません。
+実験では、`cl-nagoya/ruri-v3-30m` だけを含む Hugging Face Hub cache を使います。利用者の Hugging Face HOME や親ディレクトリは mount しません。CLI は `process.env` を `uv` に引き継ぎ、Python の `snapshot_download(repo_id=...)` は `cache_dir` を指定せず `HF_HUB_CACHE` を参照します。HF Hubのtoken file pathは `HF_TOKEN_PATH`（既定は `$HF_HOME/token`）です。準備containerと実験containerの両方で `HF_HOME=/tmp/hf-home`、`HF_TOKEN_PATH=/tmp/hf-home/token` とし、このcredential lookup先はcontainer内だけに置きます。`HF_HUB_CACHE` は準備時に `/model-home/hub`、実験時に `/artifacts/hf-hub-cache` とし、hostからは標準cache layoutの `hub/models--cl-nagoya--ruri-v3-30m` に相当するrepo cache directoryだけをread-onlyで渡します。tokenの有無はファイルパスだけから推定せず、Hugging Face Hubの `get_token()` が認証情報を解決しないことを確認します。
 
 cache は空の専用ディレクトリに、公開 model を認証なしで取得して用意します。次は `issue164` image のbuild後、かつ model 取得を個別に許可された場合だけ実行する手順です。Docker daemon と Docker bridge network を使い、Hugging Face Hub とその配布先へ通信します。host HOME や資格情報は mount せず、Docker は host の環境変数を自動継承しないため token も渡しません。`HF_HUB_DISABLE_IMPLICIT_TOKEN=1` で暗黙の認証も無効にします。
 
@@ -97,28 +97,41 @@ docker run --rm -i --platform linux/arm64 --network bridge \
   --mount "type=bind,src=$MODEL_HOME,dst=/model-home" \
   --env HOME=/tmp \
   --env HF_HOME=/tmp/hf-home \
+  --env HF_TOKEN_PATH=/tmp/hf-home/token \
   --env HF_HUB_CACHE=/model-home/hub \
   --env HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
   --env HF_HUB_OFFLINE=0 \
   --env TRANSFORMERS_OFFLINE=0 \
   --env HF_TOKEN= \
   --env HUGGING_FACE_HUB_TOKEN= \
-  search-docs-test:issue164 python - <<'PY'
+  search-docs-test:issue164 \
+  uv run --offline --project packages/db-engine python - <<'PY'
 import hashlib
 import json
 import os
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import get_token, snapshot_download
+from huggingface_hub.constants import HF_TOKEN_PATH
 
 repo_id = "cl-nagoya/ruri-v3-30m"
-home = Path("/model-home")
+hf_home = Path(os.environ["HF_HOME"])
+token_path = Path(HF_TOKEN_PATH)
+if hf_home != Path("/tmp/hf-home"):
+    raise SystemExit("Unexpected isolated HF_HOME.")
+if token_path != Path(os.environ["HF_TOKEN_PATH"]):
+    raise SystemExit("Hugging Face token lookup path differs from HF_TOKEN_PATH.")
+if token_path != Path("/tmp/hf-home/token") or token_path != hf_home / "token":
+    raise SystemExit("Hugging Face token lookup path is outside the isolated HF_HOME.")
+if get_token() is not None:
+    raise SystemExit("Refusing to download with a Hugging Face credential.")
+
 hub_cache = Path(os.environ["HF_HUB_CACHE"])
+if hub_cache != Path("/model-home/hub"):
+    raise SystemExit("Unexpected model cache root.")
 snapshot = Path(snapshot_download(repo_id=repo_id))
 repo_cache = hub_cache / "models--cl-nagoya--ruri-v3-30m"
 
-if (home / "token").exists():
-    raise SystemExit("Refusing to use a cache HOME containing a token.")
 model_caches = sorted(
     path.name for path in hub_cache.glob("models--*") if path.is_dir()
 )
@@ -145,7 +158,7 @@ PY
 MODEL_REPO_CACHE="$MODEL_HOME/hub/models--cl-nagoya--ruri-v3-30m"
 ```
 
-取得後に表示された revision と file hash を実験記録へ保存します。model revision は製品設定で固定されていないため、これはその cache が参照する `main` の記録であり、将来の取得内容を固定するものではありません。`MODEL_REPO_CACHE` の中には `blobs` / `refs` / `snapshots` が含まれます。上の確認は snapshot symlink の参照先がこの repo cache 内にあること、他の model cache と token file がないことを確かめます。
+取得後に表示された revision と file hash を実験記録へ保存します。model revision は製品設定で固定されていないため、これはその cache が参照する `main` の記録であり、将来の取得内容を固定するものではありません。`MODEL_REPO_CACHE` の中には `blobs` / `refs` / `snapshots` が含まれます。上の確認は、実際の `HF_HOME` / `HF_TOKEN_PATH` からHugging Face Hubがcredentialを解決しないこと、cacheに対象model以外のrepoがないこと、snapshot symlinkの参照先がこのrepo cache内であることを確認します。`/model-home/token` はtoken確認先ではありません。
 
 モデル取得後の実験用 container は offline mode で起動します。以下のように repo cache directory だけを read-only mountし、token や他 model の cache を渡しません。cache が欠けていれば model load は失敗し、network fallback はしません。
 
@@ -171,13 +184,56 @@ docker run --rm --init -it \
   --env HOME=/tmp \
   --env UV_CACHE_DIR=/tmp/uv-cache \
   --env HF_HOME=/tmp/hf-home \
+  --env HF_TOKEN_PATH=/tmp/hf-home/token \
   --env HF_HUB_CACHE=/artifacts/hf-hub-cache \
+  --env HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
+  --env HF_TOKEN= \
+  --env HUGGING_FACE_HUB_TOKEN= \
   --env HF_HUB_OFFLINE=1 \
   --env TRANSFORMERS_OFFLINE=1 \
   search-docs-test:issue164 bash
 ```
 
-`docker run` の shell 内では最初に `uname -m`、`ss -ltnp`、PID 一覧を記録します。port `24281` が container 内ですでに listen されていれば中止します。port は container namespace 内だけで使い、host に publish しません。実験ごとに新しい container を使うため、PID file / log は `/tmp/.search-docs/` 以下に隔離されます。
+`docker run` の shell 内では最初に、Hugging Face Hub が実際に解決する token がないことを確認します。`HF_HOME` と `HF_TOKEN_PATH` がそれぞれ `/tmp/hf-home` と `/tmp/hf-home/token` でない場合、または `get_token()` が `None` 以外を返した場合は実験を開始せず中止します。
+
+```bash
+uv run --offline --project packages/db-engine python - <<'PY'
+import os
+from pathlib import Path
+
+from huggingface_hub import get_token
+from huggingface_hub.constants import HF_TOKEN_PATH
+
+home = Path(os.environ["HF_HOME"])
+configured_token_path = Path(os.environ["HF_TOKEN_PATH"])
+actual_token_path = Path(HF_TOKEN_PATH)
+if (
+    home != Path("/tmp/hf-home")
+    or actual_token_path != configured_token_path
+    or actual_token_path != Path("/tmp/hf-home/token")
+    or actual_token_path != home / "token"
+):
+    raise SystemExit("Unexpected Hugging Face token lookup path.")
+if get_token() is not None:
+    raise SystemExit("A Hugging Face credential is available; abort this experiment.")
+hub_cache = Path(os.environ["HF_HUB_CACHE"])
+if hub_cache != Path("/artifacts/hf-hub-cache"):
+    raise SystemExit("Unexpected Hugging Face model cache root.")
+model_caches = sorted(
+    path.name for path in hub_cache.glob("models--*") if path.is_dir()
+)
+if model_caches != ["models--cl-nagoya--ruri-v3-30m"]:
+    raise SystemExit(f"Unexpected model caches: {model_caches}")
+repo_cache = hub_cache / "models--cl-nagoya--ruri-v3-30m"
+root = repo_cache.resolve()
+for path in repo_cache.rglob("*"):
+    if path.is_symlink() and root not in path.resolve(strict=True).parents:
+        raise SystemExit(f"Cache symlink escapes the model repo: {path}")
+print("Hugging Face credential lookup is empty.")
+PY
+```
+
+確認後に `uname -m`、`ss -ltnp`、PID 一覧を記録します。port `24281` が container 内ですでに listen されていれば中止します。port は container namespace 内だけで使い、host に publish しません。実験ごとに新しい container を使うため、PID file / log は `/tmp/.search-docs/` 以下に隔離されます。
 
 各観測の開始・終了時刻と `/proc` snapshot の所要時間を `/results` に保存します。snapshot には以下を含めます。
 

@@ -47,7 +47,9 @@ RUN mkdir -p /artifacts/hf-hub-cache/models--cl-nagoya--ruri-v3-30m
 ENV UV_PYTHON=3.12.16 \
     UV_OFFLINE=1 \
     HF_HOME=/tmp/hf-home \
+    HF_TOKEN_PATH=/tmp/hf-home/token \
     HF_HUB_CACHE=/artifacts/hf-hub-cache \
+    HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
 CMD ["bash"]
