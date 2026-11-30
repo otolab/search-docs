@@ -4,9 +4,9 @@
 
 ## CI のテスト範囲
 
-`suite` のコマンド一覧は、Docker build context に含まれる `.github/workflows/ci.yml` と、そのworkflowが参照するtest sourceに対応させます。Dockerfile は `COPY . .` でbuild contextのtreeをimageへ入れるため、docsのコマンドだけ新しいmainを参照していても、古いcheckoutからbuildすると必要なsourceは補われません。
+この節のコマンド一覧は、host checkout上の `.github/workflows/ci.yml` をsource of truthとして確認し、そのworkflowが使うtest sourceに対応させています。専用dockerignoreが `.github` を除外するため、workflow自体はDocker build contextにもimageにも含まれません。Dockerfileの `COPY . .` はignore適用後のcontextをimageへコピーし、test source filesはそのcontextに含まれます。`suite` targetで起動したcontainer内から、この節に列挙したcommandを手動実行します。
 
-このPRでは、同期前のhead `d5d8549` は現行base `cb2446f` より古く、追加されたCI commandとtest sourceを含んでいませんでした。そのhead単体のbuild contextでは、この節の全suite手順は成立しません。現行baseを通常mergeした後のPR branchにはworkflowとtest sourceの両方が含まれます。この同期後のPR tree、または同じ内容を含むPR merge treeを、PRのsuiteを確認するbuild contextとして使ってください。PR merge後は、対象のCI workflowとtest sourceを含むmain checkoutからbuildします。
+このPRでは、同期前のhead `d5d8549` は現行base `cb2446f` より古く、追加されたCI commandとtest sourceを含んでいませんでした。そのhead単体では、この節の全suite手順は成立しません。現行baseを通常mergeした後のPR checkoutにはworkflowとtest sourceの両方がありますが、build contextに入るのはtest sourceで、workflowはhost側で参照します。この同期後のPR tree、または同じ内容を含むPR merge treeをbuild contextとして使ってください。PR merge後は、対象のworkflowをhost checkout上で確認し、対応するtest sourceを含むmain treeからbuildします。
 
 作業前に `git rev-parse HEAD` と `git status --short` を記録し、実際にbuildするcheckoutに下記のworkflowとtest sourceがあることを確認してください。workflowに `working-directory` 指定はないため、以下のcommand groupはすべてrepository rootで実行します。rootの `pnpm test` や `pnpm test:integration` とCIの実行内容は同一ではありません。
 
