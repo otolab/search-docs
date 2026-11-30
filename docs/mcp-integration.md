@@ -18,8 +18,7 @@ docker run --rm -i \
   otolab/search-docs-mcp:latest
 ```
 
-**注**: Docker MCP カタログに登録完了後は `docker mcp run search-docs` でも利用可能になります。
-アプリログはstderr経由でDocker logging driverへ送られます。この例は有限のdriver保持量を設定していますが、`--rm` のため終了後はコンテナログを取得できません。終了後の確認方法は[Docker構成ガイド](./docker-deployment.md)を参照してください。
+アプリログはstderr経由でDocker logging driverへ送られます。この例は有限のdriver保持量を設定していますが、`--rm` のため終了後はコンテナログを取得できません。終了後の確認方法は[Docker構成ガイド](./docker-deployment.md)を参照してください。Docker MCP Toolkitのgateway経由は別の起動経路で、driverの保持設定は[Docker構成ガイド](./docker-deployment.md)に記載した未検証範囲です。
 
 → [Docker構成ガイド](./docker-deployment.md)
 

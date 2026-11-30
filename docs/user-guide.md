@@ -129,8 +129,7 @@ docker run --rm -i \
   otolab/search-docs-mcp:latest
 ```
 
-**注**: Docker MCP カタログに登録完了後は `docker mcp run search-docs` でも利用可能になります。
-この例の `--rm` は終了後にコンテナとローカルログを削除します。終了後もログを調べる場合は、[Docker構成ガイド](./docker-deployment.md)の `--rm` を外した例を使ってください。
+この例の `--rm` は終了後にコンテナとローカルログを削除します。終了後もログを調べる場合は、[Docker構成ガイド](./docker-deployment.md)の `--rm` を外した例を使ってください。Docker MCP Toolkitのgateway経由は別の起動経路で、driverの保持設定は同ガイドに記載した未検証範囲です。
 
 詳細: **[クイックスタート - Claude Code](./quick-start.md#方法1-claude-codeで試す30秒)** | **[Docker構成ガイド](./docker-deployment.md)**
 

@@ -120,8 +120,16 @@ MCP Serverはシステム状態に応じて利用可能なツールを動的に�
 **ランタイム依存（Node.js, Python, uv）を排除し、セキュアな境界で実行**できます。
 
 ```bash
-docker mcp run search-docs
+claude mcp add search-docs -- docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
+  -v .:/workspace:ro \
+  -v ./.search-docs:/workspace/.search-docs \
+  otolab/search-docs-mcp:latest
 ```
+
+アプリログはstderrからDocker logging driverへ送られます。この例の `--rm` は終了後にコンテナログも削除するため、後から確認する場合は[Docker構成ガイド](../../docs/docker-deployment.md)の名前付きコンテナ例を使ってください。Docker MCP Toolkitのgateway経由は別の起動経路で、driverの保持設定は同ガイドに記載した未検証範囲です。
 
 その後、Claude Codeで：
 1. 「search-docsのセットアップをお願い」と依頼
