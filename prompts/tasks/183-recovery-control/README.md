@@ -18,6 +18,7 @@ Issue #183 の現行挙動を、専用の一時ディレクトリと実プロセ
 ```sh
 node prompts/tasks/183-recovery-control/lock-control.mjs
 node prompts/tasks/183-recovery-control/bootstrap-recheck-control.mjs
+node prompts/tasks/183-recovery-control/bootstrap-service-race.mjs
 node prompts/tasks/183-recovery-control/shared-holder-liveness.mjs
 node prompts/tasks/183-recovery-control/manual-registration-removal.mjs
 node prompts/tasks/183-recovery-control/recreate-recovery.mjs
@@ -47,6 +48,8 @@ pnpm --dir packages/server exec vitest run --config vitest.config.heartbeat.ts s
 全 harness は起動した直接 child を追跡し、cleanup で終了イベントを確認してから一時 root を消します。writer harness は別 process group の診断 child も PID を stderr 到着時に記録し、終了を確認します。`cleanup-failure.mjs` は child 起動後に意図的な assertion failure を起こし、この cleanup 順序を確かめます。終了を確認できないときは DB 等の一時資材を残し、cleanup failure と一時 root の場所を報告します。
 
 `bootstrap-recheck-control.mjs` は二つの独立した local process が空の disposable DB を read-only の directory observation で同時に確認した後、同じ既存 `MaintenanceLock` API で初期 exclusive を競います。勝者だけが fixture table を作り、待機側は exclusive を取得してから table directory を再読し、作成を重ねず shared 利用へ進むことを確認します。table schema は必要 table 名だけを模した単純な fixture で、実 `SearchDocsWorker` の identity / schema / scalar-index 初期化ではありません。lock source は一時 ESM に transpile し、DB と lock は一時 root に閉じます。失敗時は harness が起動した専用 process group の停止を確認し、確認できない場合は root を残します。この試験は提案する wait/recheck 順序の制御例であり、現行 MCP / HTTP startup がこの順序で動くこと、durable transition state、SIGKILL 後 recovery、fsync / 電源断を証明しません。
+
+`bootstrap-service-race.mjs` は二つの実 MCP service process を新規 disposable project 上で起動します。外部 embedding probe を barrier にし、両者が index path 不在の read-only preflight を通過して shared registration を得るまで待ちます。実 `DBEngine` と `SearchDocsWorker` の一時複製に限り、LanceDB `connect()` 後、`init_tables()` の初期 table 一覧後、両 worker が `sections.create_table()` を呼ぶ直前に barrier を置きます。2 worker が `embedding_identity` だけを見て required tables を持たない同じ状態から同じ create call へ進む直前までを一度同期観測します。barrier 解放後の LanceDB native API 内部は同期していないため、native commit の重なりは証明しません。fake loopback OpenAI-compatible endpoint は固定 vector を返し、worker / MCP process group を追跡します。`worker.enabled` / `watcher.enabled` は無効なので、これは schema bootstrap の競合観測で writer claim / background indexing を試しません。最初の失敗 run は harness の JSONL delimiter と zombie 判定の不具合で、process 不在を `ps` で確認してから専用 temp root を除去しました。修正版は barrier ごとに PID 別ファイルを使い、終了確認後に root を除去します。workspace sandbox 内の再実行は loopback `listen` の `EPERM` で MCP 起動前に失敗し、sandbox 外で同じ disposable harness を再実行した一回は両 MCP 接続・table 作成・worker cleanup が成功しました。試験は一回の制御再現であり、初期化が常に競合安全であること、候補 `UNSTABLE` / admission protocol の動作、crash recovery、filesystem durability を証明しません。
 
 `shared-holder-liveness.mjs` は、初期化候補が空 DB を read-only で観測した後、先行側が排他下で fixture table を作り、排他を解放して長期 shared 利用に入った状況を作ります。待機側が stale preflight のまま exclusive だけを再試行すると、shared 利用が続く間は毎回拒否され、shared を解放して初めて排他取得後の再確認に進めることを別 process で確認します。既存 `MaintenanceLock` source の一時 ESM copy と synthetic table directory のみを使い、実 service / worker / LanceDB initialization は行いません。これは進行性の反例を示す制御試験であり、どの製品 admission / handoff を採用するかは決めません。
 
