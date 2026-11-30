@@ -5,6 +5,9 @@
       "command": "docker",
       "args": [
         "run", "--rm", "-i",
+        "--log-driver=json-file",
+        "--log-opt", "max-size=10m",
+        "--log-opt", "max-file=3",
         "-v", "${PWD}:/workspace:ro",
         "-v", "${PWD}/.search-docs:/workspace/.search-docs",
         "otolab/search-docs-mcp:latest",

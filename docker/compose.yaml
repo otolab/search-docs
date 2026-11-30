@@ -5,8 +5,10 @@
 #   # Embeddingサーバの起動（バックグラウンド）
 #   docker compose -f docker/compose.yaml up -d embedding-server
 #
-#   # MCPサーバの起動（stdio、インタラクティブ）
-#   docker compose -f docker/compose.yaml run --rm -i mcp-server
+#   # MCPサーバの起動（stdio、インタラクティブ。終了後もログを確認できるよう --rm は付けない）
+#   docker compose -f docker/compose.yaml run -i mcp-server
+#   # 終了後は docker ps -a --filter label=com.docker.compose.service=mcp-server でcontainerを探し、
+#   # docker logs <container-id> で確認してから docker rm <container-id> で削除する
 
 services:
   embedding-server:
@@ -25,6 +27,11 @@ services:
 
   mcp-server:
     image: ghcr.io/otolab/search-docs-mcp:latest
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     mem_limit: 512m
     cpus: 1.0
     cpu_shares: 512
@@ -33,7 +40,7 @@ services:
         condition: service_healthy
     stdin_open: true
     # volumes は利用時に指定:
-    # docker compose -f docker/compose.yaml run --rm -i \
+    # docker compose -f docker/compose.yaml run -i \
     #   -v /path/to/project:/workspace:ro \
     #   -v /path/to/project/.search-docs:/workspace/.search-docs \
     #   mcp-server

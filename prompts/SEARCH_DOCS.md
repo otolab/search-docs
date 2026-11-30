@@ -149,10 +149,13 @@ pnpm --filter @search-docs/cli build
 node packages/cli/dist/index.js server start --daemon --log .search-docs/server.log
 ```
 
-ログを確認:
+最新の HTTP サーバログを確認:
 ```bash
-tail -f .search-docs/server.log
+log_file=$(ls -t .search-docs/server.server.*.log | head -n 1)
+tail -f "$log_file"
 ```
+
+起動コマンド自身のログは `.search-docs/server.cli.<PID>.<起動時刻>.<instance ID>.log`、サーバ本体のログは `.search-docs/server.server.<PID>.<起動時刻>.<instance ID>.log` に分かれます。各ログは 1 MiB ごとにローテーションし、現行ファイルと3世代を保持します。
 
 ## トラブルシューティング
 

@@ -189,19 +189,15 @@ describe('server start - ログ記録', () => {
       testServer.close();
     }
 
-    // ログファイルが存在するか確認
-    const logExists = await fs
-      .access(logPath)
-      .then(() => true)
-      .catch(() => false);
+    const files = await fs.readdir(path.dirname(logPath));
+    const launcherLog = files.find(file => file.startsWith('server.cli.') && file.endsWith('.log'));
 
-    expect(logExists).toBe(true);
+    expect(launcherLog).toBeDefined();
 
-    if (logExists) {
-      // ログの内容を確認
-      const logContent = await fs.readFile(logPath, 'utf-8');
-      // ログストリームが開かれた後のメッセージを確認
-      expect(logContent).toContain('Log file');
+    if (launcherLog) {
+      const logContent = await fs.readFile(path.join(path.dirname(logPath), launcherLog), 'utf-8');
+      expect(logContent.split('\n')[0]).toContain('"role":"cli"');
+      expect(logContent).toContain('Launcher log file');
       expect(logContent).toContain('Checking');
       expect(logContent).toContain('ERROR');
     }

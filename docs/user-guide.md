@@ -121,12 +121,15 @@ search-docsを始める方法は3つあります：
 
 ```bash
 docker run --rm -i \
+  --log-driver=json-file \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   -v .:/workspace:ro \
   -v ./.search-docs:/workspace/.search-docs \
   otolab/search-docs-mcp:latest
 ```
 
-**注**: Docker MCP カタログに登録完了後は `docker mcp run search-docs` でも利用可能になります。
+この例の `--rm` は終了後にコンテナとローカルログを削除します。終了後もログを調べる場合は、[Docker構成ガイド](./docker-deployment.md)の `--rm` を外した例を使ってください。Docker MCP Toolkitのgateway経由は別の起動経路で、driverの保持設定は同ガイドに記載した未検証範囲です。
 
 詳細: **[クイックスタート - Claude Code](./quick-start.md#方法1-claude-codeで試す30秒)** | **[Docker構成ガイド](./docker-deployment.md)**
 
@@ -896,11 +899,11 @@ writer は監視を開始した後、保存済み文書・索引・未完了 req
 
 `index_status` には警告を先頭 25 件まで表示し、それ以外の件数を示します。長い警告も途中で省略する場合があります。writer は省略されたものを含む各警告の全文をログに書き出します。ログの場所は **writer として動作しているプロセス**の起動方法で決まります。
 
-- MCP サーバでは `--project-dir` で指定したディレクトリ（省略時はプロセスの作業ディレクトリ）の `.search-docs/server.log` を確認します。`SEARCH_DOCS_LOG_PATH` を設定した場合はそのパスです。通常の MCP クライアントによる非 TTY 起動では標準エラーに警告は転送されません。
-- Docker MCP サーバの既定はコンテナ内の `/workspace/.search-docs/server.log` です。例えば `-v "$PWD/.search-docs:/workspace/.search-docs"` でマウントした場合、ホストの `.search-docs/server.log` で確認できます。`--project-dir` や `SEARCH_DOCS_LOG_PATH` を変更した場合は、変更先と対応するマウントを確認してください。通常の非 TTY 起動では `docker logs` だけではこの警告を確認できません。
-- `search-docs server start` の CLI 起動ログは、`--log` で指定したパス、未指定ならプロジェクトの `.search-docs/server.log` に出力します。writer の警告ログは起動モードで異なります。デーモンモードでは CLI と同じパスを使い、親環境の `SEARCH_DOCS_LOG_PATH` より優先されます。`--foreground` では `--log` は writer に渡されず、親環境の `SEARCH_DOCS_LOG_PATH`、未指定ならプロジェクトの `.search-docs/server.log` が使われます。たとえば `--foreground --log /tmp/custom.log` では、環境変数がなければ警告は既定の `server.log` を確認してください。直接 HTTP サーバを起動する場合も `SEARCH_DOCS_LOG_PATH`、未指定ならプロジェクトの `.search-docs/server.log` です。
+- ホスト上で動くMCPサーバは `--project-dir` で指定したプロジェクトルート（省略時はプロセスの作業ディレクトリ）の `.search-docs/` に、`server.mcp.<PID>.<起動時刻>.<instance ID>.log` を作ります。各セッションは別ファイルになり、起動形態・PID・バージョン・projectRoot が先頭に記録されます。`console.*` と MCP の起動・状態判定ログは同じファイルに出ます。
+- Docker MCPサーバはアプリログをstderrへ送り、Docker logging driverが収集します。起動メタデータも `docker logs` で確認できます。`.search-docs` volumeは索引などのプロジェクトデータ用で、ログ出力先ではありません。Docker MCPで `SEARCH_DOCS_LOG_PATH` を設定してもファイル先には使われず、起動時にその旨を警告します。`docker run --rm` ではコンテナ終了後にローカルログを取得できません。driverの有限保持設定と終了後の取得方法は[Docker構成ガイド](./docker-deployment.md)を参照してください。
+- `search-docs server start` で起動した HTTP サーバは、`.search-docs/server.server.<PID>.<起動時刻>.<instance ID>.log` に出力します。起動コマンド自身の記録は `.search-docs/server.cli.<PID>.<起動時刻>.<instance ID>.log` に分かれます。`--log <path>` と `SEARCH_DOCS_LOG_PATH` はログのベースパスとして使われ、拡張子の前に role とプロセス識別子が付きます。daemon モードでは `--log` が親環境の `SEARCH_DOCS_LOG_PATH` より優先されます。`--foreground` では従来どおり `--log` はサーバへ渡されず、親環境の `SEARCH_DOCS_LOG_PATH`、未指定ならプロジェクトの `.search-docs/server.log` がベースになります。直接 HTTP サーバを起動する場合も同じ環境変数を使えます。`server status` は実際のサーバプロセスログのパスを表示します。
 
-標準出力が TTY の場合はコンソールにも出力されます。ログは約 1 MiB ごとに切り替わり、現行ファイルと `.1`〜`.3` を保持します。古い警告はローテーションで消えるため、必要なら早めに保存してください。ログ先が書き込み不能、容量不足、コンテナ内だけに保存してコンテナを削除した場合などは全文を取得できず、ログ出力エラーでプロセスが停止する場合もあります。ログは永続的な監査記録ではありません。
+非Dockerのプロセスログは約1 MiBごとに切り替わり、現行ファイルと `.1`〜`.3` を保持します。macOS/Linuxの通常環境では、起動時にOSのプロセス開始時刻を照合し、終了済みプロセスのログセットを新しい順に10セット残して整理します。このときの保持総数は「終了済み10セット＋現在稼働中のプロセス数」です。PIDが稼働中の場合はOSが報告するプロセス開始時刻とログの起動時刻を照合し、PID再利用後に残った過去のログを終了済みとして扱います。OSから開始時刻を取得できない場合や時刻の精度上区別できない場合は安全のためログを保持するため、その条件では10セット上限を保証できません。Docker MCPの保持はコンテナのlogging driver側で設定します。Docker標準の `json-file` は通常、サイズ上限が設定されていないため、`max-size` と `max-file` を指定してください。ログは永続的な監査記録ではありません。
 
 この処理は通常運用中に管理領域や途中ディレクトリが第三者に同時に差し替えられないこと、監視中の変更通知が届くことを前提とします。確認後の悪意ある同時差し替え、通知喪失、期限切れ後に旧 writer の中断処理が復帰する場合の完全な整合性は保証しません。
 
