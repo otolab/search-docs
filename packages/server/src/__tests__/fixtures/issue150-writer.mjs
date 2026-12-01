@@ -6,6 +6,8 @@ import { SearchDocsServer } from '../../../dist/server/search-docs-server.js';
 import { registerIndexStatusTool } from '../../../../mcp-server/dist/tools/index-status.js';
 
 let db, storage, watcher, service, originalHeartbeat;
+let pauseNextEmptySectionCheck = false;
+let resumeEmptySectionCheck;
 process.on('message', async ({ id, command, args }) => {
   try {
     let value;
@@ -97,6 +99,31 @@ process.on('message', async ({ id, command, args }) => {
       await watcher.stop();
     } else if (command === 'event') {
       await watcher.handleFileChange(args);
+    } else if (command === 'pause-empty-section-check') {
+      const findSections = db.findSectionsByPathAndHash.bind(db);
+      pauseNextEmptySectionCheck = true;
+      db.findSectionsByPathAndHash = async (...parameters) => {
+        const sections = await findSections(...parameters);
+        if (pauseNextEmptySectionCheck && sections.length === 0) {
+          pauseNextEmptySectionCheck = false;
+          process.send?.({ event: 'empty-section-check' });
+          await new Promise(resolve => { resumeEmptySectionCheck = resolve; });
+          resumeEmptySectionCheck = undefined;
+          db.findSectionsByPathAndHash = findSections;
+        }
+        return sections;
+      };
+    } else if (command === 'resume-empty-section-check') {
+      if (!resumeEmptySectionCheck) throw new Error('no empty section check is paused');
+      resumeEmptySectionCheck();
+      resumeEmptySectionCheck = undefined;
+    } else if (command === 'takeover') {
+      // Match transitionToWatching(): retry requests left in processing on the previous writer.
+      value = await db.updateManyIndexRequests(
+        { status: 'processing' },
+        { status: 'pending' },
+        { refreshConnection: true },
+      );
     } else if (command === 'processing') {
       const pending = await db.findIndexRequests({ status: 'pending' });
       if (pending.length !== 1) throw new Error(`expected one pending request, got ${pending.length}`);
