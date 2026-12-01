@@ -370,6 +370,7 @@ export class DBEngine extends EventEmitter {
    * データベースに接続
    */
   async connect(options?: { skipInitModel?: boolean }): Promise<void> {
+    if (this.disconnectPromise) throw new Error('DBEngine の停止中は接続を開始できません');
     if (this.connectionOperation) return this.connectionOperation;
     const operation = this.connectWithLock(options);
     this.connectionOperation = operation;
