@@ -232,6 +232,41 @@ def _safe_value(value) -> Any:
     return value
 
 
+def _search_section_key(result: Dict[str, Any]):
+    """検索結果の論理 section key。識別情報が足りない行は物理 ID で扱う。"""
+    document_path = result.get("document_path")
+    document_hash = result.get("document_hash")
+    section_number = result.get("section_number")
+    heading = result.get("heading")
+    depth = result.get("depth")
+    content = result.get("content")
+    start_line = result.get("start_line")
+    end_line = result.get("end_line")
+    if (
+        isinstance(document_path, str)
+        and isinstance(document_hash, str)
+        and (section_number is None or (
+            isinstance(section_number, (list, tuple))
+            and all(isinstance(number, int) for number in section_number)
+        ))
+        and isinstance(heading, str)
+        and isinstance(depth, int)
+        and isinstance(content, str)
+        and isinstance(start_line, int)
+        and isinstance(end_line, int)
+    ):
+        number_key = tuple(section_number) if section_number is not None else None
+        return (
+            "section", document_path, document_hash, number_key,
+            heading, depth, start_line, end_line, content,
+        )
+
+    row_id = result.get("id")
+    if row_id is not None:
+        return ("row", row_id)
+    return ("row-object", id(result))
+
+
 class SearchDocsWorker:
     def __init__(self, db_path: str = "./.search-docs/index", read_only: bool = False):
         """search-docs LanceDBワーカーの初期化"""
@@ -1163,11 +1198,60 @@ class SearchDocsWorker:
             for path in exclude_paths:
                 filters.append(f"document_path NOT LIKE '{_escape_like(path)}%'")
 
+        if limit <= 0:
+            return {"results": [], "total": 0}
+
         def execute_search(table):
-            search_query = table.search(query_vector).limit(limit)
-            if filters:
-                search_query = search_query.where(" AND ".join(filters))
-            return search_query.to_list()
+            has_vector_index = any(
+                "vector" in index.columns for index in table.list_indices()
+            )
+
+            def fetch(fetch_limit: int, bypass_vector_index: bool = False):
+                search_query = table.search(query_vector)
+                if bypass_vector_index:
+                    search_query = search_query.bypass_vector_index()
+                if filters:
+                    search_query = search_query.where(
+                        " AND ".join(filters),
+                        prefilter=True,
+                    )
+                return search_query.limit(fetch_limit).to_list()
+
+            def merge_results(by_key, candidates):
+                for candidate in candidates:
+                    key = _search_section_key(candidate)
+                    distance = float(candidate.get("_distance", 0))
+                    current = by_key.get(key)
+                    if current is None or distance < float(current.get("_distance", 0)):
+                        by_key[key] = candidate
+
+            fetch_limit = limit
+            distinct_results = {}
+            while True:
+                candidates = fetch(fetch_limit)
+                merge_results(distinct_results, candidates)
+                if len(distinct_results) >= limit:
+                    break
+                if len(candidates) < fetch_limit:
+                    if not has_vector_index:
+                        break
+                    # ANN は limit 未満で返っても候補を取りこぼすことがある。
+                    # 不足時だけ index を迂回し、全行を対象に追加取得する。
+                    distinct_results = {}
+                    fetch_limit = max(fetch_limit, limit)
+                    while True:
+                        candidates = fetch(fetch_limit, bypass_vector_index=True)
+                        merge_results(distinct_results, candidates)
+                        if len(distinct_results) >= limit or len(candidates) < fetch_limit:
+                            break
+                        fetch_limit *= 2
+                    break
+                fetch_limit *= 2
+
+            return sorted(
+                distinct_results.values(),
+                key=lambda result: float(result.get("_distance", 0)),
+            )[:limit]
 
         results = self._read_table(SECTIONS_TABLE, execute_search)
 
