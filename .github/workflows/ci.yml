@@ -38,6 +38,9 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Search dedup Python regression tests
+        run: uv run --project packages/db-engine python -m pytest packages/db-engine/src/python/tests/test_search_dedup.py -q
+
       - name: Unit tests
         run: pnpm test:unit
 

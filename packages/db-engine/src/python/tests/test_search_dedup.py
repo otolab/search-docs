@@ -90,6 +90,44 @@ class FakeEmbedding:
         return [1.0, 0.0, 0.0]
 
 
+class RecordingLanceQuery:
+    def __init__(self, table, query):
+        self.table = table
+        self.query = query
+        self.bypassed = False
+
+    def bypass_vector_index(self):
+        self.query = self.query.bypass_vector_index()
+        self.bypassed = True
+        self.table.bypass_calls += 1
+        return self
+
+    def where(self, *args, **kwargs):
+        self.query = self.query.where(*args, **kwargs)
+        return self
+
+    def limit(self, fetch_limit):
+        self.table.calls.append((fetch_limit, self.bypassed))
+        self.query = self.query.limit(fetch_limit)
+        return self
+
+    def to_list(self):
+        return self.query.to_list()
+
+
+class RecordingLanceTable:
+    def __init__(self, table):
+        self.table = table
+        self.calls = []
+        self.bypass_calls = 0
+
+    def list_indices(self):
+        return self.table.list_indices()
+
+    def search(self, query_vector):
+        return RecordingLanceQuery(self, self.table.search(query_vector))
+
+
 @pytest.fixture
 def worker(tmp_path):
     instance = SearchDocsWorker(str(tmp_path))
@@ -181,3 +219,69 @@ def test_search_unions_non_nested_ann_rounds_before_ranking(worker):
         "a-best", "c", "b-earlier-round-only",
     ]
     assert [item["score"] for item in result["results"]] == [0.1, 0.25, 0.4]
+
+
+def test_search_uses_exact_fallback_with_real_vector_index(worker):
+    rows = []
+    for number in range(1, 5):
+        for writer in range(2):
+            rows.append({
+                "id": f"duplicate-{number}-{writer}",
+                "document_path": "docs/matching.md",
+                "document_hash": "matching-hash",
+                "heading": f"Section {number}",
+                "depth": 1,
+                "content": f"Content {number}",
+                "is_dirty": False,
+                "token_count": 2,
+                "start_line": number * 2,
+                "end_line": number * 2 + 1,
+                "section_number": [number],
+                "vector": [1.0, number * 0.001, writer * 0.0001],
+            })
+
+    # 一つの IVF partition に固定し、index の訓練に十分な行数を用意する。
+    # 検索対象 path には4 logical section の重複8行だけを置く。
+    for index in range(256):
+        rows.append({
+            "id": f"other-{index}",
+            "document_path": f"other/{index}.md",
+            "document_hash": f"other-hash-{index}",
+            "heading": "Other",
+            "depth": 1,
+            "content": "Unfiltered content",
+            "is_dirty": False,
+            "token_count": 2,
+            "start_line": 1,
+            "end_line": 2,
+            "section_number": [1],
+            "vector": [0.0, 1.0, 0.0],
+        })
+
+    table = worker.db.create_table("sections", data=rows)
+    table.create_index(
+        index_type="IVF_FLAT",
+        metric="cosine",
+        num_partitions=1,
+    )
+    recording_table = RecordingLanceTable(table)
+    worker._sections_table = recording_table
+
+    result = worker.search({
+        "query": "query",
+        "limit": 5,
+        "includePaths": ["docs/"],
+    })
+
+    assert any("vector" in index.columns for index in table.list_indices())
+    assert recording_table.calls == [
+        (5, False),
+        (10, False),
+        (10, True),
+    ]
+    assert recording_table.bypass_calls == 1
+    assert result["total"] == 4
+    assert [item["section_number"] for item in result["results"]] == [
+        [1], [2], [3], [4],
+    ]
+    assert all(item["document_path"] == "docs/matching.md" for item in result["results"])
