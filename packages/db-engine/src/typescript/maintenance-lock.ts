@@ -63,7 +63,14 @@ export class MaintenanceLock {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
           throw error;
         }
-        await assertDirectory(this.gate, '管理 lock');
+        try {
+          await assertDirectory(this.gate, '管理 lock');
+        } catch (gateError) {
+          // 先行 holder が EEXIST の直後に gate を解放すると、
+          // lstat までの間に gate が消えることがある。その場合は取り直す。
+          if ((gateError as NodeJS.ErrnoException).code !== 'ENOENT') throw gateError;
+          continue;
+        }
         if (Date.now() >= deadline) throw new Error('管理領域は使用中です。残存ロックの可能性もあります');
         await new Promise(resolve => setTimeout(resolve, 20));
       }
