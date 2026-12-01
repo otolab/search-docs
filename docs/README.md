@@ -160,6 +160,13 @@ Docker構成ガイド
 
 ### 開発者向けドキュメント
 
+#### [testing.md](./testing.md)
+ローカルon-demandテスト基盤と Issue #164 の限定観測記録
+
+- CI workflowのcommand群とローカルimageの検証結果を区別
+- CPU-onlyの通常CLI cycle、model artifact、観測限界
+- suite imageのsource欠落と再現性上の未完了項目
+
 #### [release-process.md](./release-process.md)
 リリースプロセスの完全ガイド
 
