@@ -3,6 +3,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DBEngine } from '../index.js';
+import { MaintenanceLock } from '../maintenance-lock.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -49,6 +50,7 @@ describe('DBEngine bootstrap', () => {
       'preflightModel', 'initModel', 'verifyInitialization',
       'preflightModel', 'preflightModel', 'preflightModel',
     ]);
+    await expect(new MaintenanceLock(managementPath).acquireExclusive()).rejects.toThrow(/使用中/);
     await expect(access(path.join(managementPath, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
     await engine.releaseStorageRegistration();

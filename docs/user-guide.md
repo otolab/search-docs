@@ -361,7 +361,7 @@ MCP の `index_purge` は同じ確認を行った場合に `confirmIsolated: tru
 
 未完了マーカーが残った場合は、まず上記の停止と対象確認を行い、残存ロックを安全に除去してから `index recreate --confirm-isolated` を実行できます。削除対象は設定の `storage.indexPath` が指す **index cache だけ**です（標準配置では `<project>/.search-docs/index`）。文書コピー `<project>/.search-docs/documents`、`.search-docs` ディレクトリ全体、プロジェクト設定ファイルは削除しません。`recreate` は設定された元文書から cache を再構築するため、元文書が利用できない場合や検査で拒否された場合は進めず、バックアップからの復旧を含め管理者に相談してください。
 
-この復旧は、協調するプロセスの停止後に index cache を作り直す手順です。複数 table / commit にまたがる処理の原子性や request の冪等な再実行は保証せず、Issue #199 で扱います。電源断・kernel crash の実機試験や LanceDB native commit の内部検証も行っていません。marker と lock の fsync により通常起動を止める設計ですが、非協調プロセス、fsync を正しく実装しない filesystem / device、データベース側の耐久性までは保証しません。
+この復旧は、協調するプロセスの停止後に index cache を作り直す手順です。`UNSTABLE` で中断した IndexRequest は、安定後に選ばれた writer が `pending` に戻して再処理しますが、これは書き込みの冪等性を保証するものではありません。Issue #199 では検索結果から同じ section の重複を除く対応を行いました。DB 内の物理重複、書き込みの冪等性、旧 writer の fencing は解決していません。電源断・kernel crash の実機試験や LanceDB native commit の内部検証も行っていません。marker と lock の fsync により通常起動を止める設計ですが、非協調プロセス、fsync を正しく実装しない filesystem / device、データベース側の耐久性までは保証しません。
 
 ### 5. サーバの停止
 

@@ -509,6 +509,9 @@ export class DBEngine extends EventEmitter {
             } finally {
               await lease.release();
             }
+            // bootstrap した接続も通常利用へ進む前に shared 登録を持ち直す。
+            // 次の周回で登録後の read-only preflight を行う。
+            this.storageRegistrationRelease = await lock.acquireSharedAfterExclusiveWait();
             continue;
           }
           this.storageRegistrationRelease = await lock.acquireSharedAfterExclusiveWait();
