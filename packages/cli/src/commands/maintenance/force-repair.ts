@@ -63,7 +63,12 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
     if (options.confirm !== confirmation) throw new Error('プレビュー後に対象または設定が変わりました。再度プレビューしてください');
     incomplete = true;
     await lease.markIncomplete();
-    const writable = new DBEngine({ dbPath: checked.indexPath, readOnly: false });
+    const writable = new DBEngine({
+      dbPath: checked.indexPath,
+      readOnly: false,
+      maintenancePath: lock.managementPath,
+      writeAdmissionOwner: true,
+    });
     try {
       await writable.connect({ skipInitModel: true });
       await writable.recreateRepairTable(table, config.indexing.vectorDimension);

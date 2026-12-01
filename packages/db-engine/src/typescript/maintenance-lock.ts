@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rmdir, lstat, open, realpath, readFile, writeFile, unlink } from 'node:fs/promises';
+import { mkdir, readdir, rmdir, lstat, open, realpath, readFile, writeFile, unlink, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { FilesConfig } from '@search-docs/types';
+import { activateUnstableOwner, deactivateUnstableOwner } from './write-admission.js';
+
+const BOOTSTRAP_WAIT_MS = 30_000;
 
 /** 同一の管理領域を参照するプロセスを調停する。残存ロックは自動削除しない。 */
 export class MaintenanceLock {
@@ -17,11 +20,15 @@ export class MaintenanceLock {
     this.incomplete = path.join(directory, 'incomplete');
   }
 
+  get managementPath(): string {
+    return this.directory;
+  }
+
   private async initialize(): Promise<void> {
-    await mkdir(this.directory, { recursive: true });
+    await ensureDirectory(this.directory);
     const stat = await lstat(this.directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('管理領域がディレクトリではないか、シンボリックリンクです');
-    await mkdir(this.users, { recursive: true });
+    await ensureDirectory(this.users);
     const usersStat = await lstat(this.users);
     if (!usersStat.isDirectory() || usersStat.isSymbolicLink()) throw new Error('利用登録領域が不正です');
   }
@@ -41,10 +48,15 @@ export class MaintenanceLock {
     const deadline = Date.now() + 1000;
     while (true) {
       try {
-        await mkdir(this.gate);
+        await mkdir(this.gate, { mode: 0o700 });
+        // gate の作成を永続化してから管理状態を確認・変更する。
+        await syncDirectory(this.directory);
         break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw error;
+        }
+        await assertDirectory(this.gate, '管理 lock');
         if (Date.now() >= deadline) throw new Error('管理領域は使用中です。残存ロックの可能性もあります');
         await new Promise(resolve => setTimeout(resolve, 20));
       }
@@ -52,7 +64,7 @@ export class MaintenanceLock {
     try {
       return await action();
     } finally {
-      await rmdir(this.gate);
+      await removeDurably(this.gate, this.directory, '管理 lock');
     }
   }
 
@@ -70,19 +82,91 @@ export class MaintenanceLock {
           if (existing !== this.identity) throw new Error('同じ保存先に異なるプロジェクト設定の利用者がいます');
         }
       }
-      await mkdir(registration);
+      await mkdir(registration, { mode: 0o700 });
+      await syncDirectory(this.users);
       if (this.identity) {
-        try { await writeFile(identityPath, this.identity, { flag: 'wx', mode: 0o600 }); }
-        catch (error) { await rmdir(registration); throw error; }
+        try {
+          await writeFile(identityPath, this.identity, { flag: 'wx', mode: 0o600 });
+          await syncFile(identityPath);
+          await syncDirectory(registration);
+        } catch (error) {
+          await unlink(identityPath).catch(() => {});
+          await removeDurably(registration, this.users, '利用登録').catch(() => {});
+          throw error;
+        }
       }
     });
     let released = false;
     return async () => {
       if (released) return;
       if (this.identity) await unlink(identityPath);
-      await rmdir(registration);
+      if (this.identity) await syncDirectory(registration);
+      await removeDurably(registration, this.users, '利用登録');
       released = true;
     };
+  }
+
+  /** exclusive が解放されるまで有限時間待ってから shared 登録する。 */
+  async acquireSharedAfterExclusiveWait(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<() => Promise<void>> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      await this.waitForExclusive(Math.max(1, deadline - Date.now()));
+      try {
+        return await this.acquireShared();
+      } catch (error) {
+        if (!String(error).includes('保守操作が実行中')) throw error;
+        if (Date.now() >= deadline) {
+          throw new Error('保守または初期化の完了を待てません。残存 lock の可能性があります');
+        }
+      }
+    }
+  }
+
+  /**
+   * 起動初期化用の排他を取得する。既存利用者がいる場合は busy とし、
+   * 別の初期化が進行中の場合だけ有限時間待って再試行する。
+   */
+  async acquireBootstrapExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<ExclusiveMaintenance> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const lease = await this.tryAcquireBootstrapExclusive();
+      if (lease) return lease;
+      if (Date.now() >= deadline) {
+        throw new Error('DB 初期化の排他を取得できません。残存 lock の可能性があります');
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
+  /** 既存 bootstrap を横取りせず、排他が空いていれば取得する。 */
+  async tryAcquireBootstrapExclusive(): Promise<ExclusiveMaintenance | null> {
+    return await this.withGate(async () => {
+      if (await this.exists(this.exclusive)) return null;
+      if (await this.exists(this.incomplete)) {
+        throw new Error('前回の初期化または保守が未完了です。DB cache の明示復旧が必要です');
+      }
+      if ((await readdir(this.users)).length > 0) {
+        throw new Error('データを使用中のプロセスがあります。停止後に再試行してください');
+      }
+      await mkdir(this.exclusive, { mode: 0o700 });
+      await syncDirectory(this.directory);
+      return new ExclusiveMaintenance(this.directory, this.exclusive, this.incomplete);
+    });
+  }
+
+  /** exclusive が解放されるまで有限時間待つ。marker は自動回収しない。 */
+  async waitForExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (await this.exists(this.exclusive)) {
+      await assertDirectory(this.exclusive, '保守 lock');
+      if (Date.now() >= deadline) {
+        throw new Error('保守または初期化が完了しません。残存 lock の可能性があります');
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    if (await this.exists(this.incomplete)) {
+      throw new Error('前回の初期化または保守が未完了です。DB cache の明示復旧が必要です');
+    }
   }
 
   /** 未完了マーカーが残っていても、他の利用者がいなければ再試行できる。 */
@@ -91,9 +175,10 @@ export class MaintenanceLock {
       if (await this.exists(this.exclusive)) throw new Error('保守操作が実行中です');
       if ((await readdir(this.users)).length > 0) throw new Error('データを使用中のプロセスがあります');
       if (options.requireComplete && await this.exists(this.incomplete)) throw new Error('前回の保守操作が未完了です。復旧が必要です');
-      await mkdir(this.exclusive);
+      await mkdir(this.exclusive, { mode: 0o700 });
+      await syncDirectory(this.directory);
     });
-    return new ExclusiveMaintenance(this.exclusive, this.incomplete);
+    return new ExclusiveMaintenance(this.directory, this.exclusive, this.incomplete);
   }
 }
 
@@ -151,39 +236,61 @@ export async function strictMaintenanceLock(options: {
 export class ExclusiveMaintenance {
   private released = false;
   private completionUncertain = false;
+  private markerCreated = false;
 
-  constructor(private readonly exclusive: string, private readonly incomplete: string) {}
+  constructor(
+    private readonly directory: string,
+    private readonly exclusive: string,
+    private readonly incomplete: string,
+  ) {}
 
   async markIncomplete(): Promise<void> {
     if (this.released) throw new Error('保守ロックは解放済みです');
-    // 管理ディレクトリ自体が今回作られた場合も、その親への登録を同期する。
-    await syncDirectory(path.dirname(path.dirname(this.incomplete)));
     try {
-      await mkdir(this.incomplete);
+      await mkdir(this.incomplete, { mode: 0o700 });
+      this.markerCreated = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const stat = await lstat(this.incomplete);
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('未完了マーカーが不正です');
+      this.markerCreated = true;
     }
-    await syncDirectory(path.dirname(this.incomplete));
+    await syncDirectory(this.directory);
+    activateUnstableOwner(this.directory);
   }
 
   async complete(): Promise<void> {
     if (this.released) throw new Error('保守ロックは解放済みです');
+    if (!this.markerCreated) throw new Error('未完了マーカーを作成していません');
     await rmdir(this.incomplete);
     try {
-      await syncDirectory(path.dirname(this.incomplete));
+      await syncDirectory(this.directory);
+      this.markerCreated = false;
+      deactivateUnstableOwner(this.directory);
     } catch (error) {
-      // マーカー削除の永続性が不明なら排他を残して通常利用を遮断する。
+      // 削除の永続性が不明なら marker を戻し、排他を残して通常利用を遮断する。
+      deactivateUnstableOwner(this.directory);
+      let restoreError: unknown;
+      try {
+        await mkdir(this.incomplete, { mode: 0o700 });
+        await syncDirectory(this.directory);
+      } catch (restoreFailure) {
+        restoreError = restoreFailure;
+      }
       this.completionUncertain = true;
+      if (restoreError) throw new AggregateError([error, restoreError], '未完了マーカーを同期・復元できません');
       throw error;
     }
   }
 
   async release(): Promise<void> {
     if (this.released) return;
-    if (this.completionUncertain) throw new Error('完了状態を同期できないため保守ロックを保持します');
-    await rmdir(this.exclusive);
+    if (this.completionUncertain) {
+      deactivateUnstableOwner(this.directory);
+      throw new Error('完了状態を同期できないため保守ロックを保持します');
+    }
+    deactivateUnstableOwner(this.directory);
+    await removeDurably(this.exclusive, this.directory, '保守 lock');
     this.released = true;
   }
 }
@@ -191,6 +298,58 @@ export class ExclusiveMaintenance {
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await open(directory, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function syncFile(file: string): Promise<void> {
+  const handle = await open(file, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function ensureDirectory(directory: string): Promise<void> {
+  try {
+    const existing = await stat(directory);
+    if (!existing.isDirectory()) throw new Error(`管理領域が通常のディレクトリではありません: ${directory}`);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const parent = path.dirname(directory);
+  if (parent === directory) throw new Error(`管理領域を作成できません: ${directory}`);
+  await ensureDirectory(parent);
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const created = await lstat(directory);
+  if (!created.isDirectory() || created.isSymbolicLink()) {
+    throw new Error(`管理領域が通常のディレクトリではありません: ${directory}`);
+  }
+  await syncDirectory(parent);
+}
+
+async function assertDirectory(target: string, label: string): Promise<void> {
+  const current = await lstat(target);
+  if (!current.isDirectory() || current.isSymbolicLink()) throw new Error(`${label} が不正です`);
+}
+
+async function removeDurably(target: string, parent: string, label: string): Promise<void> {
+  await rmdir(target);
+  try {
+    await syncDirectory(parent);
+  } catch (error) {
+    let restoreError: unknown;
+    try {
+      await mkdir(target, { mode: 0o700 });
+      await syncDirectory(parent);
+    } catch (restoreFailure) {
+      restoreError = restoreFailure;
+    }
+    if (restoreError) {
+      throw new AggregateError([error, restoreError], `${label} の削除状態を確認できず、lock を復元できません`);
+    }
+    throw error;
+  }
 }
 
 /** 標準配置に限り共有登録する。非標準配置と Windows は調停対象外。 */

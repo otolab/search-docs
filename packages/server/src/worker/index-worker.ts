@@ -283,6 +283,7 @@ export class IndexWorker {
       console.log(`[IndexWorker] Completed: ${request.documentPath} (${hashPrefix})`);
     } catch (error) {
       if (generation !== this.generation) return;
+      if (isWriteAdmissionClosed(error)) throw error;
       console.error(`[IndexWorker] Failed to process ${request.documentPath}:`, error);
 
       await this.dbEngine.updateIndexRequest(request.id, {
@@ -319,4 +320,8 @@ export class IndexWorker {
       processing: this.isProcessing,
     };
   }
+}
+
+function isWriteAdmissionClosed(error: unknown): boolean {
+  return error instanceof Error && error.name === 'WriteAdmissionClosedError';
 }

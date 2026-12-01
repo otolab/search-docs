@@ -5,7 +5,8 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { stopProcessTree } from './process-tree.js';
-import { acquireStandardStorageRegistration } from './maintenance-lock.js';
+import { acquireStandardStorageRegistration, MaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';
+import { assertWriteAdmitted, isUnstableOwner, isWriteAdmissionOpen } from './write-admission.js';
 
 /** DB 子プロセスの停止を確認できず、保守の排他を維持する必要がある。 */
 export class UnconfirmedProcessStopError extends Error {
@@ -37,6 +38,7 @@ function getPackageRoot(): string {
 }
 
 interface PendingRequest {
+  method: string;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
 }
@@ -91,7 +93,62 @@ export interface DBEngineOptions {
    * テーブル作成・インデックス更新をスキップし、検索のみ行う
    */
   readOnly?: boolean;
+
+  /** strict 起動では identity を含む管理 lock を呼び出し元から渡す。 */
+  maintenanceLock?: MaintenanceLock;
+
+  /** transaction-based maintenance から管理 lock の配置を渡す。 */
+  maintenancePath?: string;
+
+  /** 排他 lease を保持する保守処理からのみ指定する。 */
+  writeAdmissionOwner?: boolean;
 }
+
+interface InitializationPreflight {
+  coreReady: boolean;
+  requiresInitialization: boolean;
+}
+interface EmbeddingModelResult { success: boolean; model_name: string; dimension: number }
+
+const WRITE_METHODS = new Set([
+  'initModel',
+  'addSections',
+  'deleteSectionsByPath',
+  'deleteSectionsByPathExceptHash',
+  'markDirty',
+  'createIndexRequest',
+  'updateIndexRequest',
+  'updateManyIndexRequests',
+  'skipCapturedIndexRequests',
+  'claimWriter',
+  'updateHeartbeat',
+  'releaseWriter',
+  'recreateRepairTable',
+]);
+
+const INITIALIZATION_METHODS = new Set([
+  'initModel',
+  'preflightModel',
+  'verifyInitialization',
+]);
+const READ_METHODS = new Set([
+  'search',
+  'getSectionsByPath',
+  'getSectionById',
+  'findSectionsByPathAndHash',
+  'getDirtySections',
+  'getStats',
+  'findIndexRequests',
+  'countIndexRequests',
+  'getIndexedPaths',
+  'getPathsWithStatus',
+  'getWriterHeartbeat',
+  'repairTables',
+  'probeRepairTable',
+  'checkRepairDimension',
+  'preflightModel',
+  'verifyInitialization',
+]);
 
 export interface DBEngineStatus {
   status: 'ok' | 'error';
@@ -238,7 +295,12 @@ export class DBEngine extends EventEmitter {
   private pendingRequests = new Map<number, PendingRequest>();
   private isReady = false;
   private buffer = ''; // 受信データのバッファ
-  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions'>;
+  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions' | 'maintenanceLock' | 'maintenancePath' | 'writeAdmissionOwner'>;
+  private storageRegistrationRelease: (() => Promise<void>) | null = null;
+  private retainStorageRegistration = false;
+  private initializedModel: EmbeddingModelResult | null = null;
+  private connectionOperation: Promise<void> | null = null;
+  private unstableLeaseActive = false;
   private performanceCsvPath: string | null = null;
   private performanceCsvStream: fs.WriteStream | null = null;
   private memoryCheckInterval: NodeJS.Timeout | null = null;
@@ -285,6 +347,9 @@ export class DBEngine extends EventEmitter {
       dbPath: options.dbPath || './.search-docs/index',
       maxBatchTokens: options.maxBatchTokens ?? 4000,
       readOnly: options.readOnly,
+      maintenanceLock: options.maintenanceLock,
+      maintenancePath: options.maintenancePath,
+      writeAdmissionOwner: options.writeAdmissionOwner,
     };
     this.pythonMaxMemoryMB = options.pythonMaxMemoryMB ?? null;
     this.memoryCheckIntervalMs = options.memoryCheckIntervalMs ?? 30000;
@@ -301,6 +366,205 @@ export class DBEngine extends EventEmitter {
    * データベースに接続
    */
   async connect(options?: { skipInitModel?: boolean }): Promise<void> {
+    if (this.connectionOperation) return this.connectionOperation;
+    const operation = this.connectWithLock(options);
+    this.connectionOperation = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.connectionOperation === operation) this.connectionOperation = null;
+    }
+  }
+
+  private async connectWithLock(options?: { skipInitModel?: boolean }): Promise<void> {
+    if (options?.skipInitModel && !this.options.readOnly && !this.options.writeAdmissionOwner) {
+      if (this.worker && this.connectionState === 'ready') return;
+      if (this.worker) return this.connectedPromise;
+      this.resetConnectionPromiseIfNeeded();
+      this.connectionAttempted = true;
+      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+      try {
+        await this.connectInternal({ skipInitModel: true });
+      } catch (error) {
+        await this.disconnect();
+        throw error;
+      }
+      return;
+    }
+
+    if (options?.skipInitModel && this.options.readOnly) {
+      if (this.worker && this.connectionState === 'ready') return;
+      if (this.worker) return this.connectedPromise;
+      this.resetConnectionPromiseIfNeeded();
+      this.connectionAttempted = true;
+      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+      try {
+        await this.connectInternal({ skipInitModel: true });
+      } catch (error) {
+        try { await this.disconnect(); }
+        catch (stopError) {
+          throw new AggregateError([error, stopError], '読み取り専用 DB 接続に失敗し、Python worker の停止も確認できません');
+        }
+        throw error;
+      }
+      return;
+    }
+
+    if (options?.skipInitModel) {
+      if (this.options.writeAdmissionOwner && !isUnstableOwner(this.getMaintenancePath())) {
+        throw new Error('保守排他を確認できないため DB 接続を拒否しました');
+      }
+      return this.connectInternal(options);
+    }
+
+    if (this.worker && this.connectionState === 'ready') return;
+    if (this.worker) return this.connectedPromise;
+    this.resetConnectionPromiseIfNeeded();
+    this.connectionAttempted = true;
+
+    if (this.options.readOnly) {
+      try {
+        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+        await this.connectInternal({ skipInitModel: true, deferInitModel: true });
+        const preflight = await this.preflightInitialization();
+        if (preflight.requiresInitialization) {
+          throw new Error('読み取り専用接続では初期化が必要な DB を開けません');
+        }
+        this.initializedModel = await this.sendRequest('preflightModel') as EmbeddingModelResult;
+        this.finishInitialization();
+        return;
+      } catch (error) {
+        this.connectionState = 'error';
+        this.connectionError = error instanceof Error ? error : new Error(String(error));
+        this.rejectConnected(this.connectionError);
+        try {
+          await this.disconnect();
+        } catch (stopError) {
+          throw new AggregateError([error, stopError], '読み取り専用 DB 接続に失敗し、Python worker の停止も確認できません');
+        }
+        throw error;
+      }
+    }
+
+    if (this.options.writeAdmissionOwner) {
+      if (!isUnstableOwner(this.getMaintenancePath())) {
+        throw new Error('保守排他を確認できないため DB 接続を拒否しました');
+      }
+      return this.connectInternal(options);
+    }
+
+    try {
+      const lock = this.getMaintenanceLock();
+      while (true) {
+        if (!this.worker) {
+          await lock.waitForExclusive();
+          if (await this.isIndexDirectoryEmpty()) {
+            const lease = await lock.tryAcquireBootstrapExclusive();
+            if (!lease) {
+              await lock.waitForExclusive();
+              continue;
+            }
+            try {
+              // 新規 DB は path を作る前に marker を永続化する。
+              await lease.markIncomplete();
+              this.unstableLeaseActive = true;
+              try {
+                await this.connectInternal({ skipInitModel: true, deferInitModel: true });
+                const preflight = await this.preflightInitialization();
+                if (preflight.requiresInitialization) {
+                  this.initializedModel = await this.sendRequest('initModel') as EmbeddingModelResult;
+                  const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
+                  if (!verification.coreReady || verification.requiresInitialization) {
+                    throw new Error('DB 初期化後の必須 table・schema・identity 検証に失敗しました');
+                  }
+                } else if (!preflight.coreReady) {
+                  throw new Error('新規 DB の初期化状態を確認できません');
+                } else {
+                  this.initializedModel = await this.sendRequest('preflightModel') as EmbeddingModelResult;
+                }
+                await lease.complete();
+              } finally {
+                this.unstableLeaseActive = false;
+              }
+            } finally {
+              await lease.release();
+            }
+            continue;
+          }
+          this.storageRegistrationRelease = await lock.acquireSharedAfterExclusiveWait();
+          await this.connectInternal({ skipInitModel: true, deferInitModel: true });
+        }
+
+        const preflight = await this.preflightInitialization();
+        if (!preflight.requiresInitialization) {
+          const sharedPreflight = await this.preflightInitialization();
+          if (sharedPreflight.requiresInitialization || !sharedPreflight.coreReady) {
+            throw new Error('shared 登録後に DB 状態が変わりました。初期化をやり直してください');
+          }
+          this.initializedModel = await this.sendRequest('preflightModel') as EmbeddingModelResult;
+          this.finishInitialization();
+          return;
+        }
+        await this.releaseStorageRegistration();
+        await this.disconnect();
+      }
+    } catch (error) {
+      this.connectionState = 'error';
+      this.connectionError = error instanceof Error ? error : new Error(String(error));
+      this.rejectConnected(this.connectionError);
+      try {
+        await this.disconnect();
+      } catch (stopError) {
+        throw new AggregateError([error, stopError], 'DB 接続に失敗し、Python worker の停止も確認できません');
+      }
+      throw error;
+    }
+  }
+
+  private resetConnectionPromiseIfNeeded(): void {
+    if (!this.connectionAttempted) return;
+    this.connectedPromise = new Promise((resolve, reject) => {
+      this.resolveConnected = resolve;
+      this.rejectConnected = reject;
+    });
+    void this.connectedPromise.catch(() => {});
+  }
+
+  private getMaintenancePath(): string {
+    return this.options.maintenanceLock?.managementPath
+      ?? this.options.maintenancePath
+      ?? path.join(path.dirname(path.resolve(this.options.dbPath)), '.search-docs-maintenance');
+  }
+
+  private getMaintenanceLock(): MaintenanceLock {
+    return this.options.maintenanceLock ?? new MaintenanceLock(this.getMaintenancePath());
+  }
+
+  private async preflightInitialization(): Promise<InitializationPreflight> {
+    return await this.sendRequest('preflightModel') as InitializationPreflight;
+  }
+
+  private async isIndexDirectoryEmpty(): Promise<boolean> {
+    const indexPath = path.resolve(this.options.dbPath);
+    try {
+      const info = await fs.promises.lstat(indexPath);
+      if (!info.isDirectory() || info.isSymbolicLink()) {
+        throw new Error(`Index path is not a regular directory: ${indexPath}`);
+      }
+      return (await fs.promises.readdir(indexPath)).length === 0;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
+  }
+
+  private finishInitialization(): void {
+    this.connectionState = 'ready';
+    this.resolveConnected();
+    this.startMemoryMonitoring();
+  }
+
+  private async connectInternal(options?: { skipInitModel?: boolean; deferInitModel?: boolean }): Promise<void> {
     console.log('[DBEngine.connect] Starting connection...');
     if (this.disconnectPromise) throw new Error('DBEngine の停止中は接続を開始できません');
 
@@ -531,10 +795,14 @@ export class DBEngine extends EventEmitter {
     }
 
     if (options?.skipInitModel) {
-      // メンテナンス用: embedding model なしで接続完了
-      console.log('[DBEngine.connect] Skipping initModel (maintenance mode)');
-      this.connectionState = 'ready';
-      this.resolveConnected();
+      if (options.deferInitModel) {
+        this.connectionState = 'initializing_model';
+      } else {
+        // メンテナンス用: embedding model なしで接続完了
+        console.log('[DBEngine.connect] Skipping initModel (maintenance mode)');
+        this.connectionState = 'ready';
+        this.resolveConnected();
+      }
     } else {
       // モデルの初期化を確認
       console.log('[DBEngine.connect] Initializing embedding model...');
@@ -554,6 +822,7 @@ export class DBEngine extends EventEmitter {
           throw error;
         }
         console.log(`[DBEngine.connect] Embedding model initialized: ${initResult.model_name} (${initResult.dimension}d)`);
+        this.initializedModel = initResult;
 
         // 接続完了
         this.connectionState = 'ready';
@@ -641,6 +910,7 @@ export class DBEngine extends EventEmitter {
 
     return new Promise((resolve, reject) => {
       this.pendingRequests.set(id, {
+        method: 'ping',
         resolve: resolve as (value: unknown) => void,
         reject,
       });
@@ -671,8 +941,81 @@ export class DBEngine extends EventEmitter {
    * connect後に明示的に呼び出す
    */
   async initModel(): Promise<{ success: boolean; model_name: string; dimension: number }> {
-    const result = await this.sendRequest('initModel');
-    return result as { success: boolean; model_name: string; dimension: number };
+    if (this.initializedModel?.success) return this.initializedModel;
+    if (this.options.readOnly) throw new Error('読み取り専用接続では DB を初期化できません');
+    if (this.isWriteAdmissionOwner()) {
+      const result = await this.sendRequest('initModel') as EmbeddingModelResult;
+      const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
+      if (!verification.coreReady || verification.requiresInitialization) {
+        throw new Error('排他下での DB 初期化後に必須 table・schema・identity を確認できません');
+      }
+      this.initializedModel = result;
+      return result;
+    }
+
+    const current = await this.preflightInitialization();
+    if (!current.requiresInitialization) {
+      if (!current.coreReady) throw new Error('DB 初期化状態を確認できません');
+      this.initializedModel = await this.sendRequest('preflightModel') as EmbeddingModelResult;
+      return this.initializedModel;
+    }
+
+    await this.releaseStorageRegistration();
+    this.connectionState = 'initializing_model';
+    let lease: ExclusiveMaintenance;
+    try {
+      lease = await this.getMaintenanceLock().acquireBootstrapExclusive();
+    } catch (error) {
+      try { await this.disconnect(); }
+      catch (stopError) {
+        throw new AggregateError([error, stopError], 'DB 初期化の排他を取得できず、Python worker の停止も確認できません');
+      }
+      throw error;
+    }
+    try {
+      await lease.markIncomplete();
+      this.unstableLeaseActive = true;
+      try {
+        const preflight = await this.preflightInitialization();
+        if (!preflight.requiresInitialization) {
+          if (!preflight.coreReady) throw new Error('DB 初期化状態を確認できません');
+          this.initializedModel = await this.sendRequest('preflightModel') as EmbeddingModelResult;
+        } else {
+          this.initializedModel = await this.sendRequest('initModel') as EmbeddingModelResult;
+          const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
+          if (!verification.coreReady || verification.requiresInitialization) {
+            throw new Error('DB 初期化後の必須テーブル・schema・identity 検証に失敗しました');
+          }
+        }
+        await lease.complete();
+      } finally {
+        this.unstableLeaseActive = false;
+      }
+    } finally {
+      await lease.release();
+    }
+    try {
+      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+      const verified = await this.preflightInitialization();
+      if (!verified.coreReady || verified.requiresInitialization) {
+        await this.releaseStorageRegistration();
+        throw new Error('shared 登録後の DB 検証に失敗しました');
+      }
+    } catch (error) {
+      try { await this.disconnect(); }
+      catch (stopError) {
+        throw new AggregateError([error, stopError], '初期化後の共有登録に失敗し、Python worker の停止も確認できません');
+      }
+      throw error;
+    }
+    this.connectionState = 'ready';
+    this.resolveConnected();
+    return this.initializedModel;
+  }
+
+  private isWriteAdmissionOwner(): boolean {
+    return this.unstableLeaseActive
+      || (this.options.writeAdmissionOwner === true && isUnstableOwner(this.getMaintenancePath()));
   }
 
   /**
@@ -768,12 +1111,28 @@ export class DBEngine extends EventEmitter {
         this.workerGroups.delete(group);
       }
       if (this.worker === worker) this.worker = null;
+      if (!this.retainStorageRegistration) await this.releaseStorageRegistration();
       this.connectionState = 'disconnected';
       this.connectionError = null;
     })();
     this.disconnectPromise = stopping;
     void stopping.then(() => { this.disconnectPromise = null; }, () => {});
     return stopping;
+  }
+
+  async releaseStorageRegistration(): Promise<void> {
+    if (!this.storageRegistrationRelease) return;
+    const release = this.storageRegistrationRelease;
+    await release();
+    this.storageRegistrationRelease = null;
+  }
+
+  retainStorageRegistrationOnDisconnect(): void {
+    this.retainStorageRegistration = true;
+  }
+
+  async isWriteAdmissionOpen(): Promise<boolean> {
+    return await isWriteAdmissionOpen(this.getMaintenancePath());
   }
 
   /**
@@ -1127,8 +1486,25 @@ export class DBEngine extends EventEmitter {
    * JSON-RPCリクエストを送信
    */
   private async sendRequest(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> {
+    if (WRITE_METHODS.has(method)) {
+      const owner = this.isWriteAdmissionOwner();
+      if (this.options.writeAdmissionOwner && !isUnstableOwner(this.getMaintenancePath())) {
+        throw new Error('保守排他を確認できないため書き込みを拒否しました');
+      }
+      try {
+        await assertWriteAdmitted(this.getMaintenancePath(), owner);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('不安定状態')) {
+          this.emit('writeAdmissionClosed', error);
+        }
+        throw error;
+      }
+    } else if (!READ_METHODS.has(method)) {
+      throw new Error(`書込み区分を確認できない DB 操作を拒否しました: ${method}`);
+    }
+
     if (!this.worker || !this.isReady ||
-        (this.connectionState !== 'ready' && method !== 'initModel')) {
+        (this.connectionState !== 'ready' && !INITIALIZATION_METHODS.has(method))) {
       throw new Error('Not connected to database');
     }
 
@@ -1141,7 +1517,7 @@ export class DBEngine extends EventEmitter {
     };
 
     return new Promise((resolve, reject) => {
-      this.pendingRequests.set(id, { resolve, reject });
+      this.pendingRequests.set(id, { method, resolve, reject });
 
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id);

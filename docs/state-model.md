@@ -45,18 +45,24 @@ MCPサーバは**SearchDocsServerをin-processで直接保持**します。HTTP�
 
 ## 保存先の協調ロック
 
-標準配置の `.search-docs-maintenance` は、同じ保存先を使う search-docs プロセス間で共有利用と破壊的保守を調停する。通常起動・writer 昇格時の strict 診断、MCP / CLI の通常 repair は `admission` を取得せず、並行して実行する。診断は read-only のまま行い、必須テーブルが初期化中に見つからない場合だけ短時間の再診断を行う。再診断後も欠落や読み取り失敗が続けば起動・repair を拒否する。
+標準配置の `.search-docs-maintenance` は、同じ保存先を使う search-docs プロセス間で共有利用、初期化、破壊的保守を調停する。起動時に cache が空なら shared 登録前に排他を取り、marker 下で初期化する。既存 cache は DB worker を開く前に shared 登録し、DB 構造を read-only で確認する。初期化中の DB、identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。
 
 | 状態 | 取得・作成する処理 | 保護するもの | 残った場合 |
 |------|--------------------|--------------|------------|
-| `gate` | 共有登録の作成・排他保守の開始時に短時間取得 | `users` の登録と `exclusive` 取得が同時に通る競合を防ぐ | 自動解除せず、通常利用と保守を拒否する |
-| `users/<UUID>` | MCP / HTTP のサービス、通常 repair など共有利用の開始時に登録 | 利用中に破壊的保守が始まらないようにする | 同じ設定での通常起動は追加登録できる。`exclusive` は登録が残る間拒否される |
-| `exclusive` | purge、rebuild、force-repair など破壊的保守の開始時に取得 | 破壊的な DB・文書変更中に通常共有利用が始まらないようにする | 自動解除せず、通常利用と他の排他保守を拒否する |
-| `incomplete` | 破壊的変更開始後、異常終了時に残す | 変更未完了のデータを通常利用へ渡さない | 通常利用を拒否する安全ラッチ。状態確認なしに削除しない |
+| `gate` | shared 登録または exclusive 取得の短時間取得 | `users` 登録と `exclusive` 取得の競合を防ぐ | 自動解除せず、通常利用と保守を拒否する |
+| `users/<UUID>` | DB を読む通常サービスの接続時に登録 | 利用中に bootstrap / 破壊的保守が始まらないようにする | `exclusive` は登録が残る間 busy を返す |
+| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 初期化・破壊的変更中に通常利用や別の初期化が始まらないようにする | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
+| `incomplete` | 初期化・変更より前に fsync して作成 | 中断状態の DB を通常利用・writer 選挙へ渡さない | 通常利用を拒否する `UNSTABLE` ラッチ。状態確認なしに削除しない |
 
-`gate` と `users` の作成途中に強制終了すると、`gate` または identity のない登録が残り、通常起動も fail-closed で拒否されることがある。これらは PID や所有プロセスの起動時刻を記録せず、自動回収しない。停止中のプロセス確認と手動復旧の手順は利用者向けガイドを参照する。
+新規 bootstrap は `users` が空のときだけ `exclusive` を取得する。すでに DB を使うプロセスがあれば busy を返す。並列 bootstrap は先行処理の完了を最大30秒待ち、排他解除後に DB を読み直す。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。
 
-`admission` は旧版で診断・初期化・repair を直列化していた状態で、現行版では取得・確認しない。旧版が残した同名ディレクトリも現行版の起動を妨げない。
+管理領域と `gate` / `users` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。`incomplete` は DB の read-only 検証後に削除してから、管理領域を fsync する。同期結果が不明なら marker または lock を残す側に倒す。
+
+通常 write が `UNSTABLE` に拒否された writer は監視・索引処理を止める。処理中の IndexRequest は `failed` にせず `processing` のまま残し、安定後に再選出された writer が `pending` に戻して再処理する。周期 optimize / pruning は通常 write の一部で、独立した `UNSTABLE` 遷移は行わない。
+
+`bootstrap` や永続 `write-admission` lock のような別状態は作らない。`exclusive` と `incomplete` が担う排他・停止後の安全ラッチと重なり、強制終了時に追加の残存物と復旧手順を増やすためである。旧版の `admission` ディレクトリは現行版では参照しない。
+
+SIGKILL、電源断、kernel crash で残った lock / marker は自動回収しない。管理領域の所在、停止中のプロセスと Python 子プロセス、保存先を確認して手動復旧する手順は利用者向けガイドを参照する。
 
 ## 各状態の詳細
 

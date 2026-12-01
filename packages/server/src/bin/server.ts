@@ -100,8 +100,7 @@ export async function main(): Promise<void> {
       documentsPath: config.storage.documentsPath,
       files: config.files,
     });
-    releaseStorageRegistration = await maintenanceLock.acquireShared();
-    await diagnoseStrictConfig(config);
+    await diagnoseStrictConfig(config, { skipDatabase: true });
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
     ensureStartupNotInterrupted();
     projectRootForCleanup = projectRoot;
@@ -223,6 +222,7 @@ export async function main(): Promise<void> {
     // DBエンジン初期化
     const dbEngine = new DBEngine({
       dbPath: path.resolve(projectRoot, config.storage.indexPath),
+      maintenanceLock,
       embeddingUrl,
       embeddingDimension: config.indexing.vectorDimension,
       embeddingOptions: prepareEmbeddingOptions(config.indexing.embedding),
@@ -235,6 +235,8 @@ export async function main(): Promise<void> {
     });
     startupEngine = dbEngine;
     await dbEngine.connect();
+    releaseStorageRegistration = () => dbEngine.releaseStorageRegistration();
+    await diagnoseStrictConfig(config);
 
     // SearchDocsサーバ初期化
     const searchDocsServer = new SearchDocsServer(config, storage, dbEngine, packageJson.version);
@@ -278,7 +280,10 @@ export async function main(): Promise<void> {
     console.log(`  - RPC endpoint: http://${config.server.host}:${config.server.port}/rpc`);
     console.log(`  - Mode: read-write (watcher enabled)`);
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) diagnosticStopUnconfirmed = true;
+    if (error instanceof UnconfirmedProcessStopError) {
+      diagnosticStopUnconfirmed = true;
+      startupEngine?.retainStorageRegistrationOnDisconnect();
+    }
     if (!shutdownRequested) {
       console.error('Failed to start server:', error);
     }

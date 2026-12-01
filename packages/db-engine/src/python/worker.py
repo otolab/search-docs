@@ -235,10 +235,17 @@ def _safe_value(value) -> Any:
 class SearchDocsWorker:
     def __init__(self, db_path: str = "./.search-docs/index", read_only: bool = False):
         """search-docs LanceDBワーカーの初期化"""
+        db_path_object = Path(db_path)
+        try:
+            self._storage_was_nonempty = any(db_path_object.iterdir())
+        except FileNotFoundError:
+            self._storage_was_nonempty = False
         Path(db_path).mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self.read_only = read_only
         self.db = connect_lancedb(db_path)
+        self._prepared_identity = None
+        self._prepared_model_result = None
 
         # Embedding URLを取得（initModel()でサーバに接続）
         self.embedding_url = self._get_embedding_url()
@@ -745,6 +752,10 @@ class SearchDocsWorker:
 
             if method == "ping":
                 result = self.ping()
+            elif method == "preflightModel":
+                result = self.preflight_model()
+            elif method == "verifyInitialization":
+                result = self.verify_initialization()
             elif method == "initModel":
                 result = self.init_model()
             elif method == "addSections":
@@ -842,9 +853,33 @@ class SearchDocsWorker:
         provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
         if provider not in EMBEDDING_PROVIDERS:
             raise RuntimeError(f'Unknown embedding provider: {provider}')
-        return EMBEDDING_PROVIDERS[provider](self)
+        EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+        identity = self._prepared_identity
+        if identity is None:
+            raise RuntimeError('Embedding model identity could not be prepared')
+        self._check_embedding_identity(identity['provider'], identity['model'], identity['digest'])
+        if not self.read_only:
+            self.init_tables()
+        return self._prepared_model_result
 
-    def _init_legacy_model(self) -> Dict[str, Any]:
+    def preflight_model(self) -> Dict[str, Any]:
+        """embedding 設定と既存 DB を、書き込みなしで検査する。"""
+        provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
+        if provider not in EMBEDDING_PROVIDERS:
+            raise RuntimeError(f'Unknown embedding provider: {provider}')
+        EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+        return self._diagnose_prepared_model()
+
+    def verify_initialization(self) -> Dict[str, Any]:
+        """初期化後の必須 table / schema / identity を read-only で再確認する。"""
+        if self._prepared_identity is None:
+            self.preflight_model()
+        result = self._diagnose_prepared_model()
+        if not result['coreReady'] or result['requiresInitialization']:
+            raise RuntimeError('DB 初期化後の必須 table / schema / identity 検証に失敗しました')
+        return result
+
+    def _init_legacy_model(self, prepare_only: bool = False) -> Dict[str, Any]:
         import urllib.request as _urllib_request
         import urllib.error as _urllib_error
 
@@ -900,12 +935,99 @@ class SearchDocsWorker:
             if (len(vector) != self.vector_dimension or
                     not all(np.isfinite(value) for value in vector)):
                 raise RuntimeError(f'Invalid embedding for {model_name}: expected {self.vector_dimension} finite values')
-        self._check_embedding_identity(provider, model_name, model_digest)
-        if not self.read_only:
-            self.init_tables()
         self.embedding_model = embedding_model
+        self._prepared_identity = {
+            'provider': provider, 'model': model_name, 'digest': model_digest,
+            'dimension': self.vector_dimension,
+        }
+        self._prepared_model_result = {
+            "success": True, "model_name": model_name, "dimension": self.vector_dimension,
+        }
+        if not prepare_only:
+            self._check_embedding_identity(provider, model_name, model_digest)
+            if not self.read_only:
+                self.init_tables()
+        return self._prepared_model_result
 
-        return {"success": True, "model_name": model_name, "dimension": self.vector_dimension}
+    def _diagnose_prepared_model(self) -> Dict[str, Any]:
+        if self._prepared_identity is None or self._prepared_model_result is None:
+            raise RuntimeError('Embedding model identity has not been prepared')
+
+        try:
+            tables = set(self.db.table_names())
+        except Exception as error:
+            raise RuntimeError(f'Database state is UNKNOWN; explicit recovery is required: {error}') from error
+
+        if not tables:
+            if self._storage_was_nonempty:
+                raise RuntimeError(
+                    'Database state is UNKNOWN: existing storage has no recognizable tables; '
+                    'explicit recovery is required'
+                )
+            return {
+                **self._prepared_model_result,
+                'coreReady': False,
+                'requiresInitialization': True,
+            }
+
+        if 'embedding_identity' not in tables:
+            raise RuntimeError(
+                'Database state is UNKNOWN: embedding identity is missing from a non-empty database; '
+                'explicit recovery is required'
+            )
+        missing = sorted(set(ALL_TABLES) - tables)
+        if missing:
+            raise RuntimeError(
+                f'Database state is UNKNOWN: required tables are missing ({", ".join(missing)}); '
+                'explicit recovery is required'
+            )
+
+        try:
+            identity_table = self.db.open_table('embedding_identity')
+            identity_schema = identity_table.schema
+            rows = identity_table.to_arrow().to_pylist()
+            expected_identity = self._prepared_identity
+            expected_identity_types = {
+                'provider': pa.string(),
+                'model': pa.string(),
+                'digest': pa.string(),
+                'dimension': pa.int64(),
+            }
+            if (
+                [field.name for field in identity_schema] != ['provider', 'model', 'digest', 'dimension']
+                or len(rows) != 1
+                or rows[0] != expected_identity
+            ):
+                raise RuntimeError('embedding identity is malformed or differs from the configured model')
+            for name, expected_type in expected_identity_types.items():
+                if identity_schema.field(name).type != expected_type:
+                    raise RuntimeError(f'embedding_identity.{name} has an incompatible schema')
+
+            expected_schemas = {
+                SECTIONS_TABLE: get_sections_schema(self.vector_dimension),
+                INDEX_REQUESTS_TABLE: get_index_requests_schema(),
+                WRITER_HEARTBEAT_TABLE: get_writer_heartbeat_schema(),
+            }
+            for table_name, expected_schema in expected_schemas.items():
+                actual_schema = self.db.open_table(table_name).schema
+                for expected_field in expected_schema:
+                    try:
+                        actual_field = actual_schema.field(expected_field.name)
+                    except KeyError as error:
+                        raise RuntimeError(f'{table_name} schema is missing {expected_field.name}') from error
+                    if actual_field.type != expected_field.type:
+                        raise RuntimeError(f'{table_name}.{expected_field.name} has an incompatible schema')
+        except Exception as error:
+            raise RuntimeError(
+                f'Database state is UNKNOWN: required schema or identity could not be verified; '
+                f'explicit recovery is required ({error})'
+            ) from error
+
+        return {
+            **self._prepared_model_result,
+            'coreReady': True,
+            'requiresInitialization': False,
+        }
 
     def _check_embedding_identity(self, provider: str, model: str, digest: str) -> None:
         """モデル変更による異なるベクトル空間の混在を防ぐ。"""
@@ -916,30 +1038,26 @@ class SearchDocsWorker:
             'dimension': self.vector_dimension,
         }
         if name not in tables:
-            if SECTIONS_TABLE in tables:
-                schema = self._read_table(SECTIONS_TABLE, lambda table: table.schema)
-                existing_dimension = schema.field('vector').type.list_size
-                if existing_dimension != self.vector_dimension:
-                    raise RuntimeError('Existing index dimension differs; stop all servers and rebuild the index')
-                if provider != 'builtin' or model != 'ruri-v3-30m-onnx':
-                    raise RuntimeError('Existing index has no embedding identity; stop all servers and rebuild the index')
+            if tables or self._storage_was_nonempty:
+                raise RuntimeError(
+                    'Database state is UNKNOWN: embedding identity is missing from non-empty storage; '
+                    'explicit recovery is required'
+                )
             if self.read_only:
-                if provider != 'builtin' or model != 'ruri-v3-30m-onnx':
-                    raise RuntimeError('Index has no embedding identity; stop all servers and rebuild the index')
-                return
+                raise RuntimeError('Database state is UNKNOWN: embedding identity is missing')
             try:
                 self.db.create_table(name, data=[identity])
             except ValueError:
                 # 別プロセスが同時に作成した場合も、必ず内容を照合する。
                 if name not in self.db.table_names():
                     raise
-        rows = self._read_table(name, lambda table: table.to_arrow().to_pylist())
+            return
+        rows = self.db.open_table(name).to_arrow().to_pylist()
         if len(rows) != 1 or rows[0] != identity:
-            raise RuntimeError('Embedding provider, model, endpoint or dimension differs from the index; stop all servers and rebuild the index')
-        if SECTIONS_TABLE in self.db.table_names():
-            schema = self._read_table(SECTIONS_TABLE, lambda table: table.schema)
-            if schema.field('vector').type.list_size != self.vector_dimension:
-                raise RuntimeError('Existing index dimension differs; stop all servers and rebuild the index')
+            raise RuntimeError(
+                'Database state is UNKNOWN: embedding provider, model, endpoint or dimension differs; '
+                'stop all servers and explicitly recover the index'
+            )
 
     def _create_token_aware_batches(
         self,

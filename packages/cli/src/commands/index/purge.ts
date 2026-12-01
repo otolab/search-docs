@@ -35,6 +35,8 @@ export async function executeIndexPurge(options: IndexPurgeOptions): Promise<voi
           await clearIndexContents(layout.indexPath);
           engine = new DBEngine({
             dbPath: layout.indexPath,
+            maintenancePath: layout.managementPath,
+            writeAdmissionOwner: true,
             embeddingUrl,
             embeddingDimension: config.indexing.vectorDimension,
             embeddingOptions: prepareEmbeddingOptions(config.indexing.embedding),

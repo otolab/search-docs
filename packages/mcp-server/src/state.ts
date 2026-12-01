@@ -102,12 +102,11 @@ export async function createService(
   version: string
 ): Promise<ServiceInstances> {
   let maintenanceLock: Awaited<ReturnType<typeof strictMaintenanceLock>>;
-  let releaseStorageRegistration: () => Promise<void>;
+  let releaseStorageRegistration: (() => Promise<void>) | undefined;
   try {
     maintenanceLock = await strictMaintenanceLock({
       projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath, files: config.files,
     });
-    releaseStorageRegistration = await maintenanceLock.acquireShared();
   } catch (error) {
     throw new StrictSafetyError(`保存先の安全性を確認できません: ${String(error)}`);
   }
@@ -129,9 +128,8 @@ export async function createService(
     dimension: config.indexing.vectorDimension,
   });
   try {
-    await diagnoseStrictConfig(config);
+    await diagnoseStrictConfig(config, { skipDatabase: true });
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
-    checkingSafety = false;
     const embeddingUrl = await embeddingServer.start();
 
     // 2. FileStorage初期化
@@ -142,6 +140,7 @@ export async function createService(
     // 3. DBEngine初期化
     const dbEngine = new DBEngine({
       dbPath: path.resolve(projectRoot, config.storage.indexPath),
+      maintenanceLock,
       embeddingUrl,
       embeddingDimension: config.indexing.vectorDimension,
       embeddingOptions: prepareEmbeddingOptions(config.indexing.embedding),
@@ -154,6 +153,9 @@ export async function createService(
     });
     startupEngine = dbEngine;
     await dbEngine.connect();
+    releaseStorageRegistration = () => dbEngine.releaseStorageRegistration();
+    await diagnoseStrictConfig(config);
+    checkingSafety = false;
 
     // 4. SearchDocsServer初期化
     service = new SearchDocsServer(config, storage, dbEngine, version);
@@ -180,10 +182,13 @@ export async function createService(
     watcherProcess.start();
 
     return { service, watcherProcess, dbEngine, embeddingServer, releaseStorageRegistration: async () => {
-      if (!diagnosticStopUnconfirmed) await releaseStorageRegistration();
+      if (!diagnosticStopUnconfirmed) await releaseStorageRegistration?.();
     } };
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) diagnosticStopUnconfirmed = true;
+    if (error instanceof UnconfirmedProcessStopError) {
+      diagnosticStopUnconfirmed = true;
+      startupEngine?.retainStorageRegistrationOnDisconnect();
+    }
     let stopped = !storageStarted && !diagnosticStopUnconfirmed;
     if (!storageStarted && startupEngine) {
       try { await startupEngine.disconnect(); } catch { stopped = false; }

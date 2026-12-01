@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { lstat, readdir } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { DBEngine, UnconfirmedProcessStopError } from '@search-docs/db-engine';
 import { FileStorage } from '@search-docs/storage';
 import type { SearchDocsConfig } from '@search-docs/types';
@@ -13,7 +13,10 @@ const MAX_MISSING_TABLE_ATTEMPTS = 5;
 const MISSING_TABLE_RETRY_DELAY_MS = 100;
 
 /** 呼び出し元は共有登録を保持する。DB と文書を変更しない。 */
-export async function diagnoseStrictConfig(config: SearchDocsConfig, options: { skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat' } = {}): Promise<void> {
+export async function diagnoseStrictConfig(config: SearchDocsConfig, options: {
+  skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat';
+  skipDatabase?: boolean;
+} = {}): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await diagnoseStrictConfigOnce(config, options);
@@ -30,7 +33,10 @@ function isMissingRequiredTable(error: unknown): boolean {
   return REQUIRED_TABLES.some(table => error.message === `Table '${table}' was not found`);
 }
 
-async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: { skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat' }): Promise<void> {
+async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
+  skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat';
+  skipDatabase?: boolean;
+}): Promise<void> {
   const root = config.project.root;
   for (const pattern of [...config.files.sources, ...config.files.exclude]) assertRelativePattern(pattern);
   const storagePath = path.resolve(root, config.storage.documentsPath);
@@ -44,13 +50,21 @@ async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: { ski
   const hasIndex = await exists(indexPath);
   const hasStorage = await exists(storagePath);
   if (hasIndex && !hasStorage) throw new Error('インデックスに対応する文書保存先がありません。データを変更せず確認してください');
-  if (!hasIndex && hasStorage && (await readdir(storagePath)).length !== 0) {
-    throw new Error('インデックスのない文書保存先が空ではありません。データを変更せず確認してください');
-  }
   const discovery = new FileDiscovery({ rootDir: root, config: config.files });
   for (const key of await discovery.findFiles()) await assertSourcePath(root, key);
-  if (!hasIndex) return;
   const storage = new FileStorage({ basePath: storagePath });
+  if (options.skipDatabase) return;
+  if (!hasIndex) {
+    if (hasStorage) {
+      for (const key of await storage.list({ strict: true })) {
+        assertDocumentKey(key);
+        await assertSourcePath(root, key);
+        const document = await storage.get(key);
+        if (document && document.path !== key) throw new Error(`文書コピーのキーが一致しません: ${key}`);
+      }
+    }
+    return;
+  }
   const diagnostic = new DBEngine({ dbPath: indexPath, readOnly: true });
   try {
     await diagnostic.connect({ skipInitModel: true });

@@ -44,6 +44,26 @@ describe('MaintenanceLock', () => {
     if (winner?.status === 'fulfilled') await winner.value.release();
   });
 
+  it('bootstrap は利用中なら busy、並列 bootstrap は完了後に再取得する', async () => {
+    const { lock } = await fixture();
+    const user = await lock.acquireShared();
+    await expect(lock.tryAcquireBootstrapExclusive()).rejects.toThrow(/使用中/);
+    await user();
+
+    const first = await lock.tryAcquireBootstrapExclusive();
+    expect(first).not.toBeNull();
+    await expect(lock.tryAcquireBootstrapExclusive()).resolves.toBeNull();
+    const waiting = lock.acquireBootstrapExclusive(1000);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    await first!.markIncomplete();
+    await first!.complete();
+    await first!.release();
+    const second = await waiting;
+    await second.markIncomplete();
+    await second.complete();
+    await second.release();
+  });
+
   it('失敗後のマーカーは通常利用を拒否し、再試行成功後に解除できる', async () => {
     const { lock } = await fixture();
     const first = await lock.acquireExclusive();

@@ -59,7 +59,12 @@ export async function executeIndexRecreate(options: { config?: string; confirmIs
       },
       clear: async layout => { await clearIndexContents(layout.indexPath); },
       rebuild: async ({ prepared, engineOptions }, layout) => {
-        const engine = new DBEngine({ ...engineOptions, dbPath: layout.indexPath });
+        const engine = new DBEngine({
+          ...engineOptions,
+          dbPath: layout.indexPath,
+          maintenancePath: layout.managementPath,
+          writeAdmissionOwner: true,
+        });
         await indexSynchronousSources({ prepared, engine, storage: new FileStorage({ basePath: layout.documentsPath }), indexing: config.indexing });
       },
     });
