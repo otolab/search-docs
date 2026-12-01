@@ -23,6 +23,18 @@ describe('MaintenanceLock', () => {
     await exclusive.release();
   });
 
+  it('共有登録の取得中に別登録が解放されても identity を誤判定しない', async () => {
+    const { directory } = await fixture();
+    const lock = new MaintenanceLock(directory, 'same-project');
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const release = await lock.acquireShared();
+      const [, nextRelease] = await Promise.all([release(), lock.acquireShared()]);
+      await nextRelease();
+    }
+    const exclusive = await lock.acquireExclusive();
+    await exclusive.release();
+  });
+
   it('共有利用中は排他取得できず、解放後は取得できる', async () => {
     const { lock } = await fixture();
     const release1 = await lock.acquireShared();
@@ -48,7 +60,10 @@ describe('MaintenanceLock', () => {
     const { lock } = await fixture();
     const user = await lock.acquireShared();
     await expect(lock.tryAcquireBootstrapExclusive()).rejects.toThrow(/使用中/);
+    const waitingForUser = lock.waitForUsersToExit(1000);
+    await new Promise(resolve => setTimeout(resolve, 40));
     await user();
+    await waitingForUser;
 
     const first = await lock.tryAcquireBootstrapExclusive();
     expect(first).not.toBeNull();

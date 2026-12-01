@@ -8,6 +8,22 @@ import { DBEngine } from '../index.js';
 import { MaintenanceLock } from '../maintenance-lock.js';
 
 describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
+  it('strict DBEngine は外部診断にも identity 付き lock を使う', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-identity-'));
+    const lock = new MaintenanceLock(path.join(root, '.search-docs', '.search-docs-maintenance'));
+    const acquireShared = vi.spyOn(lock, 'acquireShared').mockRejectedValue(new Error('strict identity lock'));
+    const engine = new DBEngine({
+      dbPath: path.join(root, '.search-docs', 'index'),
+      maintenanceLock: lock,
+    });
+    try {
+      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow('strict identity lock');
+      expect(acquireShared).toHaveBeenCalledOnce();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('保守操作中はサービス外診断を開始しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-lock-'));
     const lock = new MaintenanceLock(path.join(root, '.search-docs-maintenance'));

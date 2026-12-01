@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -10,10 +10,14 @@ const mocks = vi.hoisted(() => ({
   heartbeat: vi.fn(),
   indexed: vi.fn(),
   pending: vi.fn(),
+  strictLock: vi.fn(),
+  dbOptions: vi.fn(),
 }));
 
 vi.mock('@search-docs/db-engine', () => ({
+  strictMaintenanceLock: mocks.strictLock,
   DBEngine: class {
+    constructor(options: unknown) { mocks.dbOptions(options); }
     connect = mocks.connect;
     disconnect = mocks.disconnect;
     getWriterHeartbeat = mocks.heartbeat;
@@ -30,6 +34,9 @@ describe('strict heartbeat diagnosis', () => {
   afterEach(async () => {
     if (root) await rm(root, { recursive: true, force: true });
     vi.resetAllMocks();
+  });
+  beforeEach(() => {
+    mocks.strictLock.mockResolvedValue({ managementPath: '/test/.search-docs-maintenance' });
   });
 
   it('rejects an unreadable heartbeat except when explicitly selected for force repair', async () => {
@@ -49,6 +56,7 @@ describe('strict heartbeat diagnosis', () => {
 
     await expect(diagnoseStrictConfig(config)).rejects.toThrow('heartbeat unreadable');
     expect(mocks.disconnect).toHaveBeenCalledOnce();
+    expect(mocks.dbOptions).toHaveBeenCalledWith(expect.objectContaining({ maintenanceLock: expect.any(Object) }));
     await expect(diagnoseStrictConfig(config, { skipTable: 'writer_heartbeat' })).resolves.toBeUndefined();
     expect(mocks.heartbeat).toHaveBeenCalledOnce();
   });

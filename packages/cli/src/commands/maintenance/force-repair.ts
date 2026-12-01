@@ -37,8 +37,8 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
     const target = path.join(checked.indexPath, `${table}.lance`);
     const targetStat = await lstat(target);
     if (!targetStat.isDirectory() || targetStat.isSymbolicLink()) throw new Error('対象テーブルが通常のディレクトリではありません');
-    await diagnoseStrictConfig(config, { skipTable: table });
-    const diagnostic = new DBEngine({ dbPath: checked.indexPath, readOnly: true });
+    await diagnoseStrictConfig(config, { skipTable: table, maintenanceLease: lease });
+    const diagnostic = new DBEngine({ dbPath: checked.indexPath, readOnly: true, maintenanceLease: lease });
     let selectedError = '';
     try {
       await diagnostic.connect({ skipInitModel: true });
@@ -75,7 +75,7 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
     } finally {
       await writable.disconnect().catch(error => { retainLock = true; throw error; });
     }
-    await diagnoseStrictConfig(config);
+    await diagnoseStrictConfig(config, { maintenanceLease: lease });
     await lease.complete();
     incomplete = false;
     console.log(`${table} を再作成し、通常診断に合格しました。必要に応じて再インデックスしてください。`);

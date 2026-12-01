@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { stopProcessTree } from './process-tree.js';
-import { acquireStandardStorageRegistration, MaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';
+import { acquireStandardStorageRegistration, MaintenanceLock, StorageInUseError, type ExclusiveMaintenance } from './maintenance-lock.js';
 import { assertWriteAdmitted, isUnstableOwner, isWriteAdmissionOpen } from './write-admission.js';
 
 /** DB 子プロセスの停止を確認できず、保守の排他を維持する必要がある。 */
@@ -99,6 +99,9 @@ export interface DBEngineOptions {
 
   /** transaction-based maintenance から管理 lock の配置を渡す。 */
   maintenancePath?: string;
+
+  /** 排他 lease を保持する保守処理から read-only 接続に渡す。 */
+  maintenanceLease?: ExclusiveMaintenance;
 
   /** 排他 lease を保持する保守処理からのみ指定する。 */
   writeAdmissionOwner?: boolean;
@@ -295,7 +298,7 @@ export class DBEngine extends EventEmitter {
   private pendingRequests = new Map<number, PendingRequest>();
   private isReady = false;
   private buffer = ''; // 受信データのバッファ
-  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions' | 'maintenanceLock' | 'maintenancePath' | 'writeAdmissionOwner'>;
+  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions' | 'maintenanceLock' | 'maintenancePath' | 'maintenanceLease' | 'writeAdmissionOwner'>;
   private storageRegistrationRelease: (() => Promise<void>) | null = null;
   private retainStorageRegistration = false;
   private initializedModel: EmbeddingModelResult | null = null;
@@ -349,6 +352,7 @@ export class DBEngine extends EventEmitter {
       readOnly: options.readOnly,
       maintenanceLock: options.maintenanceLock,
       maintenancePath: options.maintenancePath,
+      maintenanceLease: options.maintenanceLease,
       writeAdmissionOwner: options.writeAdmissionOwner,
     };
     this.pythonMaxMemoryMB = options.pythonMaxMemoryMB ?? null;
@@ -397,7 +401,11 @@ export class DBEngine extends EventEmitter {
       if (this.worker) return this.connectedPromise;
       this.resetConnectionPromiseIfNeeded();
       this.connectionAttempted = true;
-      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+      if (this.options.maintenanceLease) {
+        await this.options.maintenanceLease.assertActiveFor(this.getMaintenancePath());
+      } else {
+        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+      }
       try {
         await this.connectInternal({ skipInitModel: true });
       } catch (error) {
@@ -461,7 +469,16 @@ export class DBEngine extends EventEmitter {
         if (!this.worker) {
           await lock.waitForExclusive();
           if (await this.isIndexDirectoryEmpty()) {
-            const lease = await lock.tryAcquireBootstrapExclusive();
+            let lease: ExclusiveMaintenance | null | undefined;
+            try {
+              lease = await lock.tryAcquireBootstrapExclusive();
+            } catch (error) {
+              if (!(error instanceof StorageInUseError)) throw error;
+              if (await this.isIndexDirectoryEmpty()) {
+                await lock.waitForUsersToExit();
+              }
+              continue;
+            }
             if (!lease) {
               await lock.waitForExclusive();
               continue;
@@ -535,6 +552,7 @@ export class DBEngine extends EventEmitter {
   private getMaintenancePath(): string {
     return this.options.maintenanceLock?.managementPath
       ?? this.options.maintenancePath
+      ?? this.options.maintenanceLease?.managementPath
       ?? path.join(path.dirname(path.resolve(this.options.dbPath)), '.search-docs-maintenance');
   }
 
@@ -1323,11 +1341,15 @@ export class DBEngine extends EventEmitter {
     let release: (() => Promise<void>) | null = null;
     try {
       const absoluteIndex = path.resolve(this.options.dbPath);
-      release = await acquireStandardStorageRegistration({
-        projectRoot: path.dirname(absoluteIndex),
-        indexPath: absoluteIndex,
-        documentsPath: path.join(path.dirname(absoluteIndex), 'documents'),
-      });
+      if (this.options.maintenanceLock) {
+        release = await this.options.maintenanceLock.acquireShared();
+      } else {
+        release = await acquireStandardStorageRegistration({
+          projectRoot: path.dirname(absoluteIndex),
+          indexPath: absoluteIndex,
+          documentsPath: path.join(path.dirname(absoluteIndex), 'documents'),
+        });
+      }
       if (generation !== this.stopGeneration) throw new Error('診断開始中に停止が要求されました');
       const root = getPackageRoot();
       const script = path.join(root, 'src/python/duplicate_diagnostics.py');
@@ -1792,4 +1814,4 @@ export class DBEngine extends EventEmitter {
 
 export default DBEngine;
 
-export { MaintenanceLock, acquireStandardStorageRegistration, strictMaintenanceLock } from './maintenance-lock.js';
+export { MaintenanceLock, acquireStandardStorageRegistration, strictMaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';

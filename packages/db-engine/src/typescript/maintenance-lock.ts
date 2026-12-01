@@ -6,6 +6,13 @@ import { activateUnstableOwner, deactivateUnstableOwner } from './write-admissio
 
 const BOOTSTRAP_WAIT_MS = 30_000;
 
+export class StorageInUseError extends Error {
+  constructor() {
+    super('データを使用中のプロセスがあります。停止後に再試行してください');
+    this.name = 'StorageInUseError';
+  }
+}
+
 /** 同一の管理領域を参照するプロセスを調停する。残存ロックは自動削除しない。 */
 export class MaintenanceLock {
   private readonly gate: string;
@@ -97,12 +104,22 @@ export class MaintenanceLock {
       }
     });
     let released = false;
+    let releasePromise: Promise<void> | undefined;
     return async () => {
       if (released) return;
-      if (this.identity) await unlink(identityPath);
-      if (this.identity) await syncDirectory(registration);
-      await removeDurably(registration, this.users, '利用登録');
-      released = true;
+      if (!releasePromise) {
+        releasePromise = this.withGate(async () => {
+          if (released) return;
+          if (this.identity) await unlink(identityPath);
+          if (this.identity) await syncDirectory(registration);
+          await removeDurably(registration, this.users, '利用登録');
+          released = true;
+        }).catch(error => {
+          releasePromise = undefined;
+          throw error;
+        });
+      }
+      await releasePromise;
     };
   }
 
@@ -138,6 +155,18 @@ export class MaintenanceLock {
     }
   }
 
+  /** 一時利用の登録が解放されるのを有限時間待つ。登録は自動削除しない。 */
+  async waitForUsersToExit(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<void> {
+    await this.initialize();
+    const deadline = Date.now() + timeoutMs;
+    while ((await readdir(this.users)).length > 0) {
+      if (Date.now() >= deadline) {
+        throw new Error('DB を使用中のプロセスが停止しません。残存 lock の可能性があります');
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
   /** 既存 bootstrap を横取りせず、排他が空いていれば取得する。 */
   async tryAcquireBootstrapExclusive(): Promise<ExclusiveMaintenance | null> {
     return await this.withGate(async () => {
@@ -145,9 +174,7 @@ export class MaintenanceLock {
       if (await this.exists(this.incomplete)) {
         throw new Error('前回の初期化または保守が未完了です。DB cache の明示復旧が必要です');
       }
-      if ((await readdir(this.users)).length > 0) {
-        throw new Error('データを使用中のプロセスがあります。停止後に再試行してください');
-      }
+      if ((await readdir(this.users)).length > 0) throw new StorageInUseError();
       await mkdir(this.exclusive, { mode: 0o700 });
       await syncDirectory(this.directory);
       return new ExclusiveMaintenance(this.directory, this.exclusive, this.incomplete);
@@ -243,6 +270,19 @@ export class ExclusiveMaintenance {
     private readonly exclusive: string,
     private readonly incomplete: string,
   ) {}
+
+  get managementPath(): string {
+    return this.directory;
+  }
+
+  /** 排他 lease を保持している間だけ、保守用 read-only 接続に渡せる。 */
+  async assertActiveFor(managementPath: string): Promise<void> {
+    if (this.released) throw new Error('保守 lock は解放済みです');
+    if (path.resolve(managementPath) !== path.resolve(this.directory)) {
+      throw new Error('保守 lease と管理 lock の保存先が一致しません');
+    }
+    await assertDirectory(this.exclusive, '保守 lock');
+  }
 
   async markIncomplete(): Promise<void> {
     if (this.released) throw new Error('保守ロックは解放済みです');

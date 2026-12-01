@@ -129,8 +129,11 @@ export async function createService(
   });
   try {
     await diagnoseStrictConfig(config, { skipDatabase: true });
+    releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
     const embeddingUrl = await embeddingServer.start();
+    await releaseStorageRegistration();
+    releaseStorageRegistration = undefined;
 
     // 2. FileStorage初期化
     const storage = new FileStorage({
