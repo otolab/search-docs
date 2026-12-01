@@ -36,7 +36,7 @@ workflowにはservice container、job secret、外部credentialの設定は記�
 
 当時の保持済みimageはLinux arm64で、Node 22.23.5、pnpm 9.14.4、system/project Python 3.11.2、uv 0.13.10を備えていました。CLIの `dist`、Python embedding server、process・port調査用toolが入っていました。torch optional dependencyとmodel cacheは初期状態ではありませんでした。image内の `uv.lock` はcontainer/image側で生成されたもので、repositoryが管理するlockfileではありません。
 
-このimageはgeneral suiteの完成品ではありません。今回の観測では `pnpm lint` は成功し、`pnpm test:unit` は `No test files found` で終了コード1、heartbeat commandはsource不在で終了コード4でした。後続suite commandは未実施です。image内のtest sourceが欠けていたことは観測事実ですが、Dockerfile/build contextのprovenanceが不明なため、欠落原因は確定していません。image tagやIDはmachine-localであり、再実行手順として固定しません。
+`search-docs-test:suite-c1ebb00` は実際にbuildされ、上記のsuite command確認に使われました。ただし、build元のsource tree、Docker build context、Dockerfile-specific ignoreの適用状況は記録されておらず、imageのbuild手順と再現性は未確定です。このimage内での観測では `pnpm lint` は成功し、`pnpm test:unit` は `No test files found` で終了コード1、heartbeat commandはsource不在で終了コード4でした。後続suite commandは未実施です。image内のtest sourceが欠けていたことは観測事実ですが、欠落原因は確定していません。CPU-only package installは別の使い捨て実験container内でtest-only overlay/lockと隔離venvを使って行われ、Docker imageには焼き込まれていません。PR #201はdocs-onlyでDockerfileを含まず、image buildを行いません。image tagやIDはmachine-localであり、再実行手順として固定しません。
 
 現在のmainには `docker/Dockerfile.test` がなく、test imageを構築するsource-controlledな定義もありません。Docker配下にあるのは製品用composeとentrypointです。この文書はimage build手順を補ったものではなく、再現可能なDocker test environmentを完成させたものでもありません。PR #201はimage buildやinstall provenanceを提供・検証しません。
 
