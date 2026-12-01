@@ -36,9 +36,9 @@ workflowにはservice container、job secret、外部credentialの設定は記�
 
 当時の保持済みimageはLinux arm64で、Node 22.23.5、pnpm 9.14.4、system/project Python 3.11.2、uv 0.13.10を備えていました。CLIの `dist`、Python embedding server、process・port調査用toolが入っていました。torch optional dependencyとmodel cacheは初期状態ではありませんでした。image内の `uv.lock` はcontainer/image側で生成されたもので、repositoryが管理するlockfileではありません。
 
-このimageはgeneral suiteの完成品ではありません。`pnpm lint` 以外のsuite確認は失敗または未実施です。imageを作ったDockerfile/build contextのprovenanceも確認できず、source欠落の原因をこのartifactだけから確定できませんでした。image tagやIDはmachine-localであり、再実行手順として固定しません。
+このimageはgeneral suiteの完成品ではありません。今回の観測では `pnpm lint` は成功し、`pnpm test:unit` は `No test files found` で終了コード1、heartbeat commandはsource不在で終了コード4でした。後続suite commandは未実施です。image内のtest sourceが欠けていたことは観測事実ですが、Dockerfile/build contextのprovenanceが不明なため、欠落原因は確定していません。image tagやIDはmachine-localであり、再実行手順として固定しません。
 
-現在のmainには `docker/Dockerfile.test` がなく、test imageを構築するsource-controlledな定義もありません。Docker配下にあるのは製品用composeとentrypointです。この文書はimage build手順を補ったものではなく、再現可能なDocker test environmentを完成させたものでもありません。
+現在のmainには `docker/Dockerfile.test` がなく、test imageを構築するsource-controlledな定義もありません。Docker配下にあるのは製品用composeとentrypointです。この文書はimage build手順を補ったものではなく、再現可能なDocker test environmentを完成させたものでもありません。PR #201はimage buildやinstall provenanceを提供・検証しません。
 
 観測とsourceの対応は次のとおりです。
 
@@ -57,7 +57,13 @@ Issue profileはCI suiteとは別の、必要時に行う短時間の通常CLI�
 
 一度の実験では、同じLinux arm64 suite imageから、container内だけのCPU-only overlay/lock、別Python venv、uv cache、token-freeのmodel-only cacheを用意してCLI cycleを完了しました。これは一つの環境・一回の短時間観測で同じimageを両profileに使えたという事実です。すべてのsuite imageで両profileが互換であることや、再現可能なprofile実装がsource-controlledであることは示しません。
 
+実験containerの記録では `HF_HOME=/tmp/issue164-hf-home`、`HF_HUB_CACHE=/artifacts/hf-hub-cache`、`TRANSFORMERS_CACHE` は未設定でした。Hugging Face Hub、Transformers、uvはoffline flagsで実行され、該当する変数は `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`、`UV_OFFLINE=1` です。host HOME、token、host全体のHF cacheはmountしていません。専用cacheはvolume `search-docs-issue164-ruri-cache-20261201-a83f19` として記録され、対象repo cacheだけをcontainer内 `/artifacts/hf-hub-cache/models--cl-nagoya--ruri-v3-30m` にread-onlyで渡しました。専用venvとuv cacheも分離していました。
+
+実験記録からは `HF_TOKEN_PATH` の設定値、containerの `HOME`、専用venv/uv cacheの具体的なpath、named volumeのhost側backing path、mount指定の全詳細は確定できないため未記録とします。containerの `HOME` が `HF_HOME` と同じ値だったとも推定しません。これらを再実行条件として補完するには、次回は実際の起動設定をmanifestに記録する必要があります。
+
 ### CPU依存とモデルartifactの記録
+
+次の表はcache内10ファイルすべての一覧ではなく、今回参照した主要fileとwheel/closureの記録です。
 
 | Artifact | 観測値 | 再利用・再現上の注意 |
 |---|---|---|
@@ -75,16 +81,43 @@ CPU overlay、generated `uv.lock`、venv、uv cache、model cache、container lo
 
 ### CLI cycleの結果と観測限界
 
-修正後のcycleは1回です。最初のmodel lookup失敗は別の無効な起動として分け、修正後に再試行を重ねていません。
+修正後のcycleは1回です。以下は実行時の観測例であり、port `34281` とready timeout `300000` を一般仕様として定めるものではありません。最初のmodel lookup失敗は別の無効な起動として分け、修正後に再試行を重ねていません。
 
-- `search-docs embedding start --runtime torch --port 34281`: exit 0、readiness完了。
-- 実HTTP `POST /encode`: HTTP 200、256個の有限値を返しました。
-- 通常の `search-docs embedding stop --port 34281`: exit 0。
-- 成功cycleのstdout/stderrには `resource_tracker` semaphore cleanup warningはありませんでした。
+```sh
+node packages/cli/dist/index.js embedding start --runtime torch --port 34281 --ready-timeout 300000
+```
+
+readiness後に次のbodyで実推論を行いました。
+
+```http
+POST /encode
+Content-Type: application/json
+
+{"texts":["Issue 164 isolated CPU inference probe"],"dimension":256}
+```
+
+応答はHTTP 200で、256個の有限値を返しました。その後、通常CLIで停止しました。
+
+```sh
+node packages/cli/dist/index.js embedding stop --port 34281
+```
+
+startとstopはいずれもexit 0でした。成功cycleのstdout/stderrには `resource_tracker` semaphore cleanup warningはありませんでした。
+
 - stop後のprocess/resource snapshotは約39秒後と143秒後、port再利用は約67秒後に確認しました。stop直後や約1秒後のsnapshotではありません。
 - 遅延snapshot時点で対象server/uv process、listener、列挙したsemaphoreは見つかりませんでした。これらの観測は全資源・全子孫・全時点の不存在を示しません。
 
-model cacheの `refs/main` にrevision SHAの末尾改行があり、offline snapshot lookupが失敗した事例がありました。refを正確な40文字のSHAに直すとlookupが解決しました。これは専用cache内のtroubleshooting観測であり、取得済みmodel内容や別のcacheを調べたものではありません。
+#### cache lookupの失敗と補正
+
+cache lookupは次の順で切り分けました。
+
+1. revisionを直接指定した固定SHA lookupは成功しました。
+2. 専用model volumeの `refs/main` を確認すると、revision SHAの後ろに改行がありました。
+3. 使用した Hugging Face Hub 0.36.0 はこのref末尾の改行をtrimせず、model IDからの `main` lookupが失敗しました。
+4. 同じrevisionの40-byte SHAだけを、末尾改行なしで `refs/main` に記録し直しました。
+5. その後、offline状態でmodel IDによるsnapshot lookupと `modules.json` のlookupが成功しました。補正のための追加model downloadは行っていません。
+
+これは専用cache内だけで行ったtroubleshootingです。将来のcache準備では取得revisionとrefのbyte長・内容を検証し、model ID lookupをofflineで確認する必要があります。今回の手修正を恒久的なcache準備手順やsource-controlledな修正とみなしません。
 
 成功cycleのログにはmean-pooling fallback行はありませんでした。先に同様の行が出たloadはcache lookup失敗に属します。manifestと256次元出力はmean-pooling構成と整合しますが、成功loadが実際にmanifestを採用した詳細traceはなく、出力の意味的妥当性も検証していません。
 
