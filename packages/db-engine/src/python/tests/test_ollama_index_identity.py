@@ -4,11 +4,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import SearchDocsWorker
-from schemas import get_sections_schema
+from worker import SearchDocsWorker, _is_compatible_field_type
+from schemas import get_sections_schema, WRITER_HEARTBEAT_TABLE
 
 
 @pytest.fixture
@@ -139,6 +140,9 @@ def test_nonempty_storage_without_tables_is_unknown(tmp_path, ollama):
 def test_existing_valid_identity_and_tables_pass_read_only_preflight(tmp_path, ollama):
     first = make_worker(tmp_path)
     first.init_model()
+    first.claim_writer({'writer_id': 'writer', 'host': 'test', 'pid': 1})
+    heartbeat = first.db.open_table(WRITER_HEARTBEAT_TABLE)
+    assert str(heartbeat.schema.field('updated_at').type) == 'timestamp[us, tz=UTC]'
     first.perf_logger.stop()
     restarted = make_worker(tmp_path)
     result = restarted.preflight_model()
@@ -146,6 +150,22 @@ def test_existing_valid_identity_and_tables_pass_read_only_preflight(tmp_path, o
     assert result['requiresInitialization'] is False
     assert len(restarted.db.table_names()) == 4
     restarted.perf_logger.stop()
+
+
+def test_heartbeat_timestamp_schema_compatibility_stays_fail_closed():
+    expected = pa.timestamp('ms')
+    assert _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('us', tz='UTC'), expected,
+    )
+    assert _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('ms'), expected,
+    )
+    assert not _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('us', tz='America/New_York'), expected,
+    )
+    assert not _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.int64(), expected,
+    )
 
 
 def test_index_and_search_then_reject_live_model_change(tmp_path, ollama):

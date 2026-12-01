@@ -3,13 +3,16 @@ import { main } from '../server.js';
 
 const mocks = vi.hoisted(() => ({
   resolveConfig: vi.fn(),
+  dbEngineConstructor: vi.fn(),
+  dbEngineConnect: vi.fn(),
+  dbEngineDisconnect: vi.fn(),
+  dbEngineReleaseStorageRegistration: vi.fn(),
   embeddingServerConstructor: vi.fn(),
   readPidFile: vi.fn(),
   writePidFile: vi.fn(),
   deletePidFile: vi.fn(),
   isProcessAlive: vi.fn(),
   setupLogRedirect: vi.fn(),
-  acquireRegistration: vi.fn(),
   releaseRegistration: vi.fn(),
   strictMaintenanceLock: vi.fn(),
   diagnoseStrictConfig: vi.fn(),
@@ -27,7 +30,7 @@ vi.mock('@search-docs/storage', () => ({
   FileStorage: vi.fn(),
 }));
 vi.mock('@search-docs/db-engine', () => ({
-  DBEngine: vi.fn(),
+  DBEngine: mocks.dbEngineConstructor,
   strictMaintenanceLock: mocks.strictMaintenanceLock,
   UnconfirmedProcessStopError: class extends Error {},
 }));
@@ -53,35 +56,47 @@ describe('server startup cleanup', () => {
     start: vi.fn(),
     stop: vi.fn(),
   };
+  let storageRegistrationHeld = false;
 
   beforeEach(() => {
     vi.clearAllMocks();
     process.exitCode = undefined;
+    storageRegistrationHeld = false;
+    mocks.dbEngineConstructor.mockReturnValue({
+      connect: mocks.dbEngineConnect,
+      disconnect: mocks.dbEngineDisconnect,
+      releaseStorageRegistration: mocks.dbEngineReleaseStorageRegistration,
+    });
+    mocks.dbEngineConnect.mockImplementation(() => {
+      storageRegistrationHeld = true;
+    });
+    mocks.dbEngineDisconnect.mockImplementation(async () => {
+      await mocks.dbEngineReleaseStorageRegistration();
+    });
+    mocks.dbEngineReleaseStorageRegistration.mockImplementation(async () => {
+      if (!storageRegistrationHeld) return;
+      await mocks.releaseRegistration();
+      storageRegistrationHeld = false;
+    });
     mocks.embeddingServerConstructor.mockImplementation(function () { return embeddingServer; });
     embeddingServer.start.mockResolvedValue('http://localhost:24281');
     embeddingServer.stop.mockResolvedValue(undefined);
-    mocks.acquireRegistration.mockResolvedValue(mocks.releaseRegistration);
     mocks.releaseRegistration.mockResolvedValue(undefined);
-    mocks.strictMaintenanceLock.mockResolvedValue({
-      acquireShared: mocks.acquireRegistration,
-    });
+    mocks.strictMaintenanceLock.mockResolvedValue({});
     mocks.diagnoseStrictConfig.mockResolvedValue(undefined);
     mocks.mkdir.mockResolvedValue(undefined);
     mocks.resolveConfig.mockResolvedValue({
       config: {
         project: { name: 'test-project' },
         indexing: { embeddingUrl: undefined, vectorDimension: 256 },
+        worker: { maxBatchTokens: 4000, pythonMaxMemoryMB: undefined, memoryCheckIntervalMs: undefined },
         server: { host: '127.0.0.1', port: 24280 },
         storage: { indexPath: '.search-docs/index', documentsPath: '.search-docs/documents' },
       },
       configPath: '/tmp/test-project/.search-docs.json',
       projectRoot: '/tmp/test-project',
     });
-    mocks.readPidFile.mockResolvedValue({
-      pid: 87654,
-      port: 24280,
-      startedAt: '2026-10-13T00:00:00.000Z',
-    });
+    mocks.readPidFile.mockResolvedValue(null);
     mocks.isProcessAlive.mockReturnValue(true);
     mocks.deletePidFile.mockResolvedValue(undefined);
     mocks.writePidFile.mockResolvedValue(undefined);
@@ -97,25 +112,36 @@ describe('server startup cleanup', () => {
   it('stops the local embedding child when later server startup checks fail', async () => {
     const beforeSigintListeners = process.listenerCount('SIGINT');
     const beforeSigtermListeners = process.listenerCount('SIGTERM');
+    mocks.diagnoseStrictConfig
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('startup validation failed'));
 
     await main();
 
     expect(embeddingServer.start).toHaveBeenCalledOnce();
     expect(embeddingServer.stop).toHaveBeenCalledOnce();
+    expect(mocks.dbEngineConnect).toHaveBeenCalledOnce();
+    expect(mocks.dbEngineDisconnect).toHaveBeenCalledOnce();
     expect(mocks.releaseRegistration).toHaveBeenCalledOnce();
-    expect(mocks.writePidFile).not.toHaveBeenCalled();
+    expect(mocks.writePidFile).toHaveBeenCalledOnce();
+    expect(mocks.deletePidFile).toHaveBeenCalledOnce();
     expect(process.exitCode).toBe(1);
     expect(process.listenerCount('SIGINT')).toBe(beforeSigintListeners);
     expect(process.listenerCount('SIGTERM')).toBe(beforeSigtermListeners);
   });
 
-  it('retains registration when startup cleanup fails', async () => {
-    embeddingServer.stop.mockRejectedValue(new Error('stop failed'));
+  it('retains registration when the database worker stop is unconfirmed', async () => {
+    mocks.diagnoseStrictConfig
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('startup validation failed'));
+    mocks.dbEngineDisconnect.mockRejectedValueOnce(new Error('worker stop unconfirmed'));
     await main();
     expect(embeddingServer.start).toHaveBeenCalledOnce();
     expect(embeddingServer.stop).toHaveBeenCalledOnce();
-    expect(mocks.acquireRegistration).toHaveBeenCalledOnce();
+    expect(mocks.dbEngineConnect).toHaveBeenCalledOnce();
+    expect(mocks.dbEngineDisconnect).toHaveBeenCalledOnce();
     expect(mocks.releaseRegistration).not.toHaveBeenCalled();
+    expect(mocks.deletePidFile).toHaveBeenCalledOnce();
     expect(process.exitCode).toBe(1);
   });
 });

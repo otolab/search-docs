@@ -78,6 +78,19 @@ def _escape_like(value: str) -> str:
     return escaped
 
 
+def _is_compatible_field_type(table_name: str, field_name: str, actual_type, expected_type) -> bool:
+    if actual_type == expected_type:
+        return True
+    if table_name == WRITER_HEARTBEAT_TABLE and field_name == "updated_at":
+        # LanceDB promotes UTC-aware heartbeat values from timestamp[ms] to timestamp[us, tz=UTC].
+        return (
+            pa.types.is_timestamp(actual_type)
+            and actual_type.unit in ("ms", "us")
+            and actual_type.tz in (None, "UTC")
+        )
+    return False
+
+
 class PerformanceLogger:
     """パフォーマンスログを定期的に出力するクラス"""
 
@@ -1015,7 +1028,12 @@ class SearchDocsWorker:
                         actual_field = actual_schema.field(expected_field.name)
                     except KeyError as error:
                         raise RuntimeError(f'{table_name} schema is missing {expected_field.name}') from error
-                    if actual_field.type != expected_field.type:
+                    if not _is_compatible_field_type(
+                        table_name,
+                        expected_field.name,
+                        actual_field.type,
+                        expected_field.type,
+                    ):
                         raise RuntimeError(f'{table_name}.{expected_field.name} has an incompatible schema')
         except Exception as error:
             raise RuntimeError(
