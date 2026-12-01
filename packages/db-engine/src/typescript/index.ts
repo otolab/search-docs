@@ -414,6 +414,8 @@ export class DBEngine extends EventEmitter {
       if (this.options.writeAdmissionOwner && !isUnstableOwner(this.getMaintenancePath())) {
         throw new Error('保守排他を確認できないため DB 接続を拒否しました');
       }
+      this.resetConnectionPromiseIfNeeded();
+      this.connectionAttempted = true;
       return this.connectInternal(options);
     }
 
@@ -581,13 +583,6 @@ export class DBEngine extends EventEmitter {
       return this.connectedPromise;
     }
 
-    if (this.connectionAttempted) {
-      this.connectedPromise = new Promise((resolve, reject) => {
-        this.resolveConnected = resolve;
-        this.rejectConnected = reject;
-      });
-      void this.connectedPromise.catch(() => {});
-    }
     this.connectionAttempted = true;
 
     // 接続開始

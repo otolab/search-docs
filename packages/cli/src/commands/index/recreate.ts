@@ -41,7 +41,7 @@ export async function executeIndexRecreate(options: { config?: string; confirmIs
           maxBatchTokens: config.worker.maxBatchTokens,
         };
         const temporary = await mkdtemp(path.join(tmpdir(), 'search-docs-recreate-preflight-'));
-        const probe = new DBEngine({ ...engineOptions, dbPath: temporary });
+        const probe = new DBEngine({ ...engineOptions, dbPath: path.join(temporary, 'index') });
         void probe.waitForConnection().catch(() => {});
         let probeFailure: unknown;
         let probeFailed = false;
