@@ -50,10 +50,10 @@ export class MaintenanceLock {
     }
   }
 
-  private async withGate<T>(action: () => Promise<T>): Promise<T> {
+  private async withGate<T>(action: () => Promise<T>, deadline = Date.now() + 1000): Promise<T> {
     await this.initialize();
-    const deadline = Date.now() + 1000;
     while (true) {
+      if (Date.now() >= deadline) throw new Error('管理領域は使用中です。残存ロックの可能性もあります');
       try {
         await mkdir(this.gate, { mode: 0o700 });
         // gate の作成を永続化してから管理状態を確認・変更する。
@@ -72,7 +72,7 @@ export class MaintenanceLock {
           continue;
         }
         if (Date.now() >= deadline) throw new Error('管理領域は使用中です。残存ロックの可能性もあります');
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await new Promise(resolve => setTimeout(resolve, Math.min(20, Math.max(1, deadline - Date.now()))));
       }
     }
     try {
@@ -83,6 +83,10 @@ export class MaintenanceLock {
   }
 
   async acquireShared(): Promise<() => Promise<void>> {
+    return await this.acquireSharedUntil();
+  }
+
+  private async acquireSharedUntil(deadline?: number): Promise<() => Promise<void>> {
     const registration = path.join(this.users, randomUUID());
     const identityPath = path.join(registration, 'identity');
     await this.withGate(async () => {
@@ -109,7 +113,7 @@ export class MaintenanceLock {
           throw error;
         }
       }
-    });
+    }, deadline);
     let released = false;
     let releasePromise: Promise<void> | undefined;
     return async () => {
@@ -134,9 +138,10 @@ export class MaintenanceLock {
   async acquireSharedAfterExclusiveWait(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<() => Promise<void>> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
+      if (Date.now() >= deadline) throw new Error('保守または初期化の完了を待てません。残存 lock の可能性があります');
       await this.waitForExclusive(Math.max(1, deadline - Date.now()));
       try {
-        return await this.acquireShared();
+        return await this.acquireSharedUntil(deadline);
       } catch (error) {
         if (!String(error).includes('保守操作が実行中')) throw error;
         if (Date.now() >= deadline) {
@@ -153,7 +158,7 @@ export class MaintenanceLock {
   async acquireBootstrapExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<ExclusiveMaintenance> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
-      const lease = await this.tryAcquireBootstrapExclusive();
+      const lease = await this.tryAcquireBootstrapExclusive(deadline);
       if (lease) return lease;
       if (Date.now() >= deadline) {
         throw new Error('DB 初期化の排他を取得できません。残存 lock の可能性があります');
@@ -175,7 +180,7 @@ export class MaintenanceLock {
   }
 
   /** 既存 bootstrap を横取りせず、排他が空いていれば取得する。 */
-  async tryAcquireBootstrapExclusive(): Promise<ExclusiveMaintenance | null> {
+  async tryAcquireBootstrapExclusive(deadline = Date.now() + BOOTSTRAP_WAIT_MS): Promise<ExclusiveMaintenance | null> {
     return await this.withGate(async () => {
       if (await this.exists(this.exclusive)) return null;
       if (await this.exists(this.incomplete)) {
@@ -185,7 +190,7 @@ export class MaintenanceLock {
       await mkdir(this.exclusive, { mode: 0o700 });
       await syncDirectory(this.directory);
       return new ExclusiveMaintenance(this.directory, this.exclusive, this.incomplete);
-    });
+    }, deadline);
   }
 
   /** exclusive が解放されるまで有限時間待つ。marker は自動回収しない。 */

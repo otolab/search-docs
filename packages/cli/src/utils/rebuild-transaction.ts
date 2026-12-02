@@ -1,4 +1,4 @@
-import { MaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { MaintenanceLock, hasUnconfirmedWritableProcessStop } from '@search-docs/db-engine';
 import { validateRebuildLayout, type RebuildLayout } from './rebuild-layout.js';
 
 /** 未公開の手順部品。呼び出し元は対象と非協調プロセスの停止を確認する必要がある。 */
@@ -28,7 +28,7 @@ export async function runRebuildTransaction<T>(options: {
     await options.rebuild(prepared, checked);
     await lease.complete();
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) retainLock = true;
+    if (hasUnconfirmedWritableProcessStop(error)) retainLock = true;
     throw error;
   } finally {
     if (!retainLock) await lease.release();

@@ -122,7 +122,7 @@ describe.skipIf(process.platform === 'win32')('bootstrap stop and shared handoff
     }
   }, 45000);
 
-  it.each(['connect', 'initModel'] as const)('%s の shared 再診断失敗と停止未確認が重なっても登録を維持する', async mode => {
+  it.each(['connect', 'initModel'] as const)('%s の writable worker の shared 後検証失敗と同 worker の停止未確認では登録を維持する', async mode => {
     const root = await mkdtemp(path.join(tmpdir(), 'issue198-shared-failure-'));
     const service = await endpoint();
     const lock = new MaintenanceLock(path.join(root, 'control'), 'same');

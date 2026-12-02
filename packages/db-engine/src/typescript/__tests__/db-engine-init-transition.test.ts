@@ -9,7 +9,7 @@ import { MaintenanceLock } from '../maintenance-lock.js';
 
 describe.skipIf(process.platform === 'win32')('explicit initModel shared to exclusive transition', () => {
   beforeEach(() => {
-    vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<void> }, 'prepareProvider').mockResolvedValue();
+    vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<unknown> }, 'prepareProvider').mockResolvedValue({ provider: 'builtin', model: 'test', digest: '', dimension: 2 });
     vi.spyOn(DBEngine.prototype as unknown as { diagnoseExistingUnderShared(): Promise<void> }, 'diagnoseExistingUnderShared').mockResolvedValue();
   });
   afterEach(() => { vi.restoreAllMocks(); });

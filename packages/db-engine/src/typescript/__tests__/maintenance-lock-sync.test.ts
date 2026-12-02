@@ -23,7 +23,7 @@ import { ExclusiveMaintenance, MaintenanceLock } from '../maintenance-lock.js';
 import { DBEngine } from '../index.js';
 
 const roots: string[] = [];
-beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<void> }, 'prepareProvider').mockResolvedValue(); });
+beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<unknown> }, 'prepareProvider').mockResolvedValue({ provider: 'builtin', model: 'test', digest: '', dimension: 2 }); });
 afterEach(async () => { vi.restoreAllMocks(); state.failNextSync = false; state.failSyncPath = undefined; state.paths = []; await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 describe('未完了マーカーの同期', () => {
   it('マーカー本体と親を順に同期し、完了時も親を同期する', async () => {
@@ -140,7 +140,7 @@ describe('未完了マーカーの同期', () => {
     await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
   });
 
-  it('初期化 worker 停止後の登録 cleanup 失敗も未完了と排他を保持する', async () => {
+  it('bootstrap 完了後の実 shared 登録 cleanup 失敗は登録を保持し未完了扱いにしない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'maintenance-cleanup-failure-'));
     roots.push(root);
     const directory = path.join(root, 'control');
@@ -156,7 +156,8 @@ describe('未完了マーカーの同期', () => {
     });
     vi.spyOn(engine, 'releaseStorageRegistration').mockRejectedValue(new Error('registration failed'));
     await expect(engine.connect()).rejects.toThrow(/停止後の共有登録 cleanup.*registration failed/);
-    await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
+    await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+    await expect(access(path.join(directory, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
     const { isUnstableOwner } = await import('../write-admission.js');
     expect(isUnstableOwner(directory)).toBe(false);
   });

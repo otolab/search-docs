@@ -43,14 +43,14 @@ describe.skipIf(process.platform === 'win32')('existing worker protection regist
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it('登録した親が突然終了しても、生存 child の登録は残り保守を阻止する', async () => {
+  it.each(['readOnly', 'writable'] as const)('親が突然終了し child が生存した場合の登録を区別する (%s の登録モデルを模擬)', async mode => {
     const root = await mkdtemp(path.join(tmpdir(), 'worker-registration-parent-'));
     const control = path.join(root, 'control');
     const moduleUrl = pathToFileURL(path.resolve(process.cwd(), 'dist/maintenance-lock.js')).href;
     const script = `
       import { MaintenanceLock } from ${JSON.stringify(moduleUrl)};
       import { spawn } from 'node:child_process';
-      await new MaintenanceLock(${JSON.stringify(control)}, 'same-project').acquireShared();
+      if (${JSON.stringify(mode)} === 'writable') await new MaintenanceLock(${JSON.stringify(control)}, 'same-project').acquireShared();
       const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
       worker.unref();
       console.log(JSON.stringify({ pid: worker.pid }));
@@ -66,14 +66,21 @@ describe.skipIf(process.platform === 'win32')('existing worker protection regist
       parent.kill('SIGKILL');
       await parentExited;
       expect(() => process.kill(childPid!, 0)).not.toThrow();
-      const users = await readdir(path.join(control, 'users'));
-      expect(users).toHaveLength(1);
-      expect(await readFile(path.join(control, 'users', users[0], 'identity'), 'utf8')).toBe('same-project');
       const lock = new MaintenanceLock(control, 'same-project');
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
-      const next = await lock.acquireShared();
-      await next();
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      if (mode === 'writable') {
+        // 親が所有していた登録は自動回収しない。child の独立登録ではない。
+        const users = await readdir(path.join(control, 'users'));
+        expect(users).toHaveLength(1);
+        expect(await readFile(path.join(control, 'users', users[0], 'identity'), 'utf8')).toBe('same-project');
+        await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+        const next = await lock.acquireShared();
+        await next();
+        await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      } else {
+        await expect(readdir(control)).rejects.toMatchObject({ code: 'ENOENT' });
+        const exclusive = await lock.acquireExclusive();
+        await exclusive.release();
+      }
     } finally {
       if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
       if (childPid) { try { process.kill(-childPid, 'SIGKILL'); } catch { /* isolated test child only */ } }

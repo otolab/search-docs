@@ -8,7 +8,7 @@ import { DBEngine } from '../index.js';
 import { MaintenanceLock } from '../maintenance-lock.js';
 
 describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
-  it('strict DBEngine は外部診断にも identity 付き lock を使う', async () => {
+  it('重複診断は strict lock を取得しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-identity-'));
     const lock = new MaintenanceLock(path.join(root, '.search-docs', '.search-docs-maintenance'));
     const acquireShared = vi.spyOn(lock, 'acquireShared').mockRejectedValue(new Error('strict identity lock'));
@@ -16,21 +16,24 @@ describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
       dbPath: path.join(root, '.search-docs', 'index'),
       maintenanceLock: lock,
     });
+    await mkdir(path.join(root, '.search-docs', 'index'), { recursive: true });
     try {
-      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow('strict identity lock');
-      expect(acquireShared).toHaveBeenCalledOnce();
+      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow(/sections/);
+      expect(acquireShared).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('保守操作中はサービス外診断を開始しない', async () => {
+  it('exclusive / incomplete 中も重複診断を開始し、読取り失敗を返す', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-lock-'));
     const lock = new MaintenanceLock(path.join(root, '.search-docs-maintenance'));
     const exclusive = await lock.acquireExclusive();
+    await exclusive.markIncomplete();
+    await mkdir(path.join(root, 'index'));
     try {
       const engine = new DBEngine({ dbPath: path.join(root, 'index') });
-      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow(/保守操作/);
+      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow(/sections/);
     } finally {
       await exclusive.release();
       await rm(root, { recursive: true, force: true });
@@ -86,7 +89,7 @@ describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
     }
   }, 30000);
 
-  it('診断 worker の停止が未確認なら、主登録の解放後も診断自身の登録が保守を阻止する', async () => {
+  it('readOnly worker の停止未確認は報告し、主登録解放後の保守を阻止しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-stop-'));
     await mkdir(path.join(root, 'index'));
     const lock = new MaintenanceLock(path.join(root, 'control'), 'same-project');
@@ -107,10 +110,8 @@ describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
       await diagnostic.connect({ skipInitModel: true });
       await expect(diagnostic.disconnect()).rejects.toThrow('permission denied');
       await mainRelease();
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
-      const nextUser = await lock.acquireShared();
-      await nextUser();
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      const exclusive = await lock.acquireExclusive();
+      await exclusive.release();
     } finally {
       spy.mockRestore();
       try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* テスト用子プロセスのみ */ }

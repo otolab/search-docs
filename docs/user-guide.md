@@ -287,13 +287,19 @@ search-docs search "検索キーワード" --preview-lines 10 --include-path doc
 
 保存先は同じ親を持つ `index` と `documents` に限ります。別 filesystem の子 mount、保存先の symlink、同じ保存先を使う稼働中の server 間の project root や文書対象の設定の不一致など、検出できる不整合は拒否します。Windows と標準の兄弟配置でない保存先も拒否します。複数 server は同じ設定と保存先を使えますが writer は既存の heartbeat で選ばれます。
 
-利用する filesystem がロックの原子性とプロセス間の可視性を備え、すべての協調プロセスが同一の管理領域を参照することを確認してください。通常利用中は、旧版の search-docs と DB に直接アクセスするプログラムを停止してください。filesystem の性質や別名マウントは自動検証できず、旧版・直接 DB 操作・別名マウントや共有ファイルシステムの排他は保証できません。稼働中の設定照合は、保存済みデータが過去にどの project から作られたかを証明するものではありません。これらを確認できない場合は利用を停止し、管理者に相談してください。
+複数 server は疎結合で、それぞれ自身の整合性と失敗からの復帰を管理し、他 server の kill / fence / 後始末は行いません。通常 write / index は singleton writer が担当し、例外的保守・構造変更は独立した保守 lock と `UNSTABLE` で制御します。writer が `UNSTABLE` に拒否されたら処理を手放し、安定後に再選挙と queue の再処理を行います。
+
+readOnly の検索・診断に lock や shared 登録は不要で、外部保守を排除することも前提にしません。並行変更中の読み取り失敗は許容し、DB の安全性は LanceDB の性質を信頼します。readOnly worker は DB を作成・修復せず、不在や通常ディレクトリでない index は拒否します。停止・cleanup の失敗は報告しますが、readOnly child の停止未確認だけで maintenance を阻止せず、自動 SIGKILL しません。
+
+DBEngine の `readOnly: true` は `skipInitModel` の有無にかかわらず登録せず、管理領域への書込みを要求しません。重複診断は timeout・出力上限時に通常停止を試み、停止を確認できなければ失敗を報告します。
+
+書込み可能な worker と保守の協調には、filesystem の lock の原子性とプロセス間の可視性、同じ物理的管理領域が必要です。旧版や直接 DB 操作、別名マウントや共有 filesystem の排他は保証できません。稼働中の設定照合は、保存済みデータが過去にどの project から作られたかを証明するものではありません。これらを確認できない場合は利用を停止し、管理者に相談してください。
 
 既存データは自動移行・削除しません。エラー時は全プロセスを停止し、index と documents をバックアップしたうえで設定と保存先を確認してください。安全性が分からない場合は変更せず管理者に相談してください。
 
-既存 index は `embedding_identity` と必須 table / schema を read-only で確認します。検査に通る cache は書き換えずに利用します。内容があるのに `embedding_identity` がない場合や、必須 table / schema を確認できない場合は状態を `UNKNOWN` として writer を起動せず、identity や table を自動補完しません。対象を確認したうえで `index recreate --confirm-isolated` による cache 再構築を検討してください。
+既存 index は `embedding_identity` と必須 table / schema を非変更で確認します（通常 worker は書込み可能な場合があります）。検査に通る cache は書き換えずに利用します。内容があるのに `embedding_identity` がない場合や、必須 table / schema を確認できない場合は状態を `UNKNOWN` として writer を起動せず、identity や table を自動補完しません。対象を確認したうえで `index recreate --confirm-isolated` による cache 再構築を検討してください。
 
-通常の DB 初期化では、DB worker の起動や bootstrap 排他の前に embedding provider の準備を確認し、変更前と shared 接続後に endpoint と DB の identity を照合します。標準配置では index は `<project>/.search-docs/index`、文書コピーはその兄弟の `documents` で、モデルや Python / uv の標準 cache・runtime とは別の領域であることを前提とします。保存先や cache を独自配置する場合も重ねないでください。別名マウントや環境変数による任意配置は自動検証しません。endpoint の準備後でも初期化中の障害では未完了マーカーが残ることがあります。
+通常の DB 初期化では、DB worker の起動や bootstrap 排他の前に embedding provider を準備し、検証済み identity snapshot を初期化 worker に渡します。初期化中の準備用ネットワークを避け、完了後 shared 下で endpoint と DB の identity を再照合します。snapshot は準備時点の情報であり、OpenAI 互換では設定された接続先とモデルから identity を導きます。shared 後の照合は同じ URL の背後にあるモデル実体の不変性や endpoint の可用性を保証せず、実際の書込み・検索時の endpoint 障害はその処理の失敗になります。標準配置では index は `<project>/.search-docs/index`、文書コピーはその兄弟の `documents` で、モデルや Python / uv の標準 cache・runtime とは別の領域であることを前提とします。非標準 DB の書込み可能 worker の既定管理領域は DB ごとの sibling に置きます。同じ DB の書込み・保守に参加するプロセスは同一の管理領域を指定してください。保存先や cache を独自配置する場合も重ねないでください。別名マウントや環境変数による任意配置は自動検証しません。endpoint の準備後でも初期化中の障害では未完了マーカーが残ることがあります。
 
 ### 読み取れないテーブルの復旧
 
@@ -345,11 +351,11 @@ MCP の `index_purge` は同じ確認を行った場合に `confirmIsolated: tru
 再構築では brace 展開後の各対象を確認します。境界を安全に確認できない extglob・エスケープを含む `sources` や、探索結果が空の設定は、削除前に拒否します。設定を確認し、必要なら通常の glob に書き換えてください。
 手動で復旧する場合は、MCP・HTTP サーバーを含むすべての利用プロセスを停止し、設定の `storage.indexPath` をプロジェクトルートから解決してください。シンボリックリンクとマウント先を含めて実際の対象を確認し、元文書・文書コピー・他プロジェクトのデータが含まれないと確かめたうえで、必要に応じてバックアップしてください。対象を確認できない場合は削除せず、管理者に相談してください。
 
-初期化・保守の開始前に `.search-docs-maintenance/incomplete` を作成して親ディレクトリを fsync し、DB の read-only 検証後にマーカーを削除して再度 fsync します。管理 lock と登録の作成・削除も、それぞれの親ディレクトリを同期します。SIGKILL 後にマーカーが残ることはプロセス試験で確認します。電源断や kernel crash そのもの、LanceDB 内部の commit 耐久性は試験せず、共有 filesystem やストレージ機器が fsync を正しく実装することも保証できません。
+初期化・保守の開始前に `.search-docs-maintenance/incomplete` 本体と親ディレクトリを fsync します。bootstrap と recreate では、書込み可能な worker で DB の schema / identity を非変更で確認し、worker の停止確認後にマーカーを削除して親を再度 fsync します。bootstrap はその後 shared 登録して現在の endpoint と DB を再照合します。recreate は各 section の読み戻しと元文書の再確認も行いますが、完了前に独立した read-only worker で再 open はしません。CLI / MCP の purge は index 内容を削除した後、空 DB の再初期化時に schema / identity を検査し worker を停止しますが、recreate の section / 元文書再確認は行いません。管理 lock と登録の作成・削除も、それぞれの親ディレクトリを同期します。SIGKILL 後にマーカーが残ることはプロセス試験で確認します。電源断や kernel crash そのもの、LanceDB 内部の commit 耐久性は試験せず、共有 filesystem やストレージ機器が fsync を正しく実装することも保証できません。
 
 異常終了後は、まず当該データを使うすべての search-docs、旧バージョン、直接アクセスするプログラムを、共有先のホストやコンテナも含めて停止してください。親プロセスの終了だけでは Python 子プロセスも停止したとは限りません。子プロセスと保存先へのアクセスも停止したことを確認できない場合は、ロックを取り除かず管理者に相談してください。
 
-保守操作を行う前には、インデックスと文書コピーの保存先がそれぞれ search-docs 専用であること、旧版や他ホストからの直接アクセスも含めてすべて停止していること、処理中にパス・リンク・マウントを変更しないことを、利用者自身が確認する必要があります。協調するプロセスの登録は検査できますが、他ホストの非協調プロセスの停止やファイルの所有者は自動では保証できません。既知の DB の名前と構造に見えても、元文書などが混入していないか確認してください。協調プロセスは同じ物理的な管理領域を共有する必要があり、別名マウントや、必要な原子的操作を保証できない共有ファイルシステムでは排他を保証できません。
+現行の破壊的コマンドの明示確認条件として、利用者はインデックスと文書コピーの保存先が search-docs 専用であること、旧版や他ホストからの直接アクセスを含めすべて停止していること、処理中にパス・リンク・マウントを変更しないことを確認する必要があります。このコマンド固有の条件と、readOnly 利用そのものに外部保守の排除を要求しない協調モデルは別です。書込み・保守に協調するプロセスの登録は検査できますが、他ホストの非協調プロセスの停止やファイルの所有者は自動では保証できません。既知の DB の名前と構造に見えても、元文書などが混入していないか確認してください。書込み・保守の協調プロセスは同じ物理的な管理領域を共有する必要があり、別名マウントや、必要な原子的操作を保証できない共有ファイルシステムでは排他を保証できません。
 
 停止を確認した後も、設定と実際のマウント先を照合し、対象の管理領域（標準配置では index と documents の親にある `.search-docs-maintenance`）を特定してバックアップしてください。別のプロジェクトや、リンクをたどった先の領域を操作しないでください。
 

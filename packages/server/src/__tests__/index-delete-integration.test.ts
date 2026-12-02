@@ -142,7 +142,7 @@ it('UNSTABLE write rejection re-elects a writer and completes the same request',
   await once(server, 'listening');
   const port = (server.address() as { port: number }).port;
   const dbPath = join(root, 'db');
-  const managementPath = join(root, '.search-docs-maintenance');
+  const managementPath = join(root, '.db.search-docs-maintenance');
   const incompletePath = join(managementPath, 'incomplete');
   const db = new DBEngine({ dbPath, embeddingUrl: `http://127.0.0.1:${port}` });
   const storage = new FileStorage({ basePath: join(root, 'documents') });

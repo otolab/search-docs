@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { lstat } from 'node:fs/promises';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError, type ExclusiveMaintenance, type MaintenanceLock } from '@search-docs/db-engine';
+import { DBEngine, type ExclusiveMaintenance, type MaintenanceLock } from '@search-docs/db-engine';
 import { FileStorage } from '@search-docs/storage';
 import type { SearchDocsConfig } from '@search-docs/types';
 import { FileDiscovery } from './file-discovery.js';
@@ -12,7 +12,7 @@ const REQUIRED_TABLES = ['sections', 'index_requests', 'writer_heartbeat'] as co
 const MAX_MISSING_TABLE_ATTEMPTS = 5;
 const MISSING_TABLE_RETRY_DELAY_MS = 100;
 
-/** 呼び出し元は共有登録を保持する。DB と文書を変更しない。 */
+/** 登録なしで DB と文書を変更せず診断する。並行変更による失敗は許容する。 */
 export async function diagnoseStrictConfig(config: SearchDocsConfig, options: {
   skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat';
   skipDatabase?: boolean;
@@ -69,13 +69,7 @@ async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
     }
     return;
   }
-  const maintenanceLock = options.maintenanceLock ?? (options.maintenanceLease ? undefined : await strictMaintenanceLock({
-    projectRoot: root,
-    indexPath: config.storage.indexPath,
-    documentsPath: config.storage.documentsPath,
-    files: config.files,
-  }));
-  const diagnostic = new DBEngine({ dbPath: indexPath, readOnly: true, maintenanceLock, maintenanceLease: options.maintenanceLease });
+  const diagnostic = new DBEngine({ dbPath: indexPath, readOnly: true });
   let failed = false;
   let failure: unknown;
   try {
@@ -102,10 +96,7 @@ async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
     if (!failed) throw cleanupError;
     const diagnosticMessage = failure instanceof Error ? failure.message : String(failure);
     const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-    const combined = new AggregateError([failure, cleanupError], `診断と cleanup に失敗しました: 診断: ${diagnosticMessage}。cleanup: ${cleanupMessage}`);
-    // 呼び出し元が停止未確認時の登録・排他保持を継続できるよう型を保つ。
-    if (cleanupError instanceof UnconfirmedProcessStopError) throw new UnconfirmedProcessStopError(combined);
-    throw combined;
+    throw new AggregateError([failure, cleanupError], `診断と cleanup に失敗しました: 診断: ${diagnosticMessage}。cleanup: ${cleanupMessage}`);
   }
   if (failed) throw failure;
 }

@@ -6,7 +6,7 @@ import { DBEngine } from '../index.js';
 import { MaintenanceLock } from '../maintenance-lock.js';
 
 const roots: string[] = [];
-beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<void> }, 'prepareProvider').mockResolvedValue(); });
+beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<unknown> }, 'prepareProvider').mockResolvedValue({ provider: 'builtin', model: 'test', digest: '', dimension: 2 }); });
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
@@ -75,7 +75,7 @@ describe('DBEngine bootstrap', () => {
     await engine.releaseStorageRegistration();
   });
 
-  it('read-only preflight に通る既存 DB は変更せず shared 登録する', async () => {
+  it('writable worker の非変更 preflight に通る既存 DB は shared 登録する', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-existing-'));
     roots.push(root);
     const indexPath = path.join(root, 'index');

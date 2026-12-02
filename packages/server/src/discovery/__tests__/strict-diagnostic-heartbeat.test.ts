@@ -56,7 +56,9 @@ describe('strict heartbeat diagnosis', () => {
 
     await expect(diagnoseStrictConfig(config)).rejects.toThrow('heartbeat unreadable');
     expect(mocks.disconnect).toHaveBeenCalledOnce();
-    expect(mocks.dbOptions).toHaveBeenCalledWith(expect.objectContaining({ maintenanceLock: expect.any(Object) }));
+    expect(mocks.dbOptions).toHaveBeenCalledWith(expect.objectContaining({ readOnly: true }));
+    expect(mocks.dbOptions.mock.calls[0][0]).not.toHaveProperty('maintenanceLock');
+    expect(mocks.strictLock).not.toHaveBeenCalled();
     await expect(diagnoseStrictConfig(config, { skipTable: 'writer_heartbeat' })).resolves.toBeUndefined();
     expect(mocks.heartbeat).toHaveBeenCalledOnce();
   });

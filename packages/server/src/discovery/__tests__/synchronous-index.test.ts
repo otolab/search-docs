@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { DBEngine } from '@search-docs/db-engine';
+import { DBEngine, UnconfirmedProcessStopError } from '@search-docs/db-engine';
 import { FileStorage } from '@search-docs/storage';
 import { DEFAULT_CONFIG } from '@search-docs/types';
 import { indexSynchronousSources, prepareSynchronousSources } from '../../rebuild/synchronous-index.js';
@@ -120,7 +120,8 @@ describe('未公開の同期索引化', () => {
     const prepared = { ...await prepareSynchronousSources(config), sources: [] };
     const engine = {
       connect: vi.fn(async () => {}),
-      disconnect: vi.fn(async () => { throw new Error('stop failed'); }),
+      verifyInitialization: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => { throw new UnconfirmedProcessStopError(new Error('stop failed')); }),
     } as unknown as DBEngine;
     await expect(indexSynchronousSources({
       prepared, engine, storage: new FileStorage({ basePath: path.join(config.root, '.search-docs/documents') }), indexing: DEFAULT_CONFIG.indexing,

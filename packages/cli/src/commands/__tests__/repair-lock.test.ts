@@ -4,6 +4,7 @@ vi.mock('@search-docs/config', () => ({ ConfigLoader: { resolve: mocks.resolve }
 vi.mock('@search-docs/server', () => ({ diagnoseStrictConfig: mocks.diagnose }));
 vi.mock('@search-docs/db-engine', () => ({
   UnconfirmedProcessStopError: mocks.UnconfirmedProcessStopError,
+  hasUnconfirmedWritableProcessStop: (error: unknown) => error instanceof mocks.UnconfirmedProcessStopError,
   strictMaintenanceLock: vi.fn(async () => ({ acquireShared: mocks.acquire })),
   DBEngine: class { connect = mocks.connect; repairTables = mocks.repair; disconnect = mocks.disconnect; },
 }));
@@ -45,9 +46,18 @@ describe('repair の共有登録', () => {
     await expect(executeMaintenanceRepair({})).rejects.toThrow('exit');
     expect(mocks.release).not.toHaveBeenCalled();
   });
-  it('診断ワーカーの停止未確認時は共有登録を保持する', async () => {
+  it('readOnly 診断停止未確認だけでは共有登録を保持しない', async () => {
     setup();
-    mocks.diagnose.mockRejectedValue(new mocks.UnconfirmedProcessStopError('stop unconfirmed'));
+    mocks.diagnose.mockRejectedValue(new Error('readonly stop unconfirmed'));
+    mocks.disconnect.mockResolvedValue(undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
+    await expect(executeMaintenanceRepair({})).rejects.toThrow('exit');
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+  it('writable 停止未確認を含む場合は登録を維持する', async () => {
+    setup();
+    mocks.diagnose.mockRejectedValue(new mocks.UnconfirmedProcessStopError('writable stop unconfirmed'));
     mocks.disconnect.mockResolvedValue(undefined);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { MaintenanceLock } from '@search-docs/db-engine';
+import { DBEngine, MaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { FileStorage, indexSynchronousSources, prepareSynchronousSources } from '@search-docs/server';
+import { DEFAULT_CONFIG } from '@search-docs/types';
 import { runRebuildTransaction } from '../../utils/rebuild-transaction.js';
 
 const roots: string[] = [];
@@ -43,6 +45,37 @@ describe.skipIf(process.platform === 'win32')('rebuild target mutation boundary'
     })).rejects.toThrow('endpoint preparation failed');
     await expect(access(path.join(root, '.search-docs', 'index', 'old'))).resolves.toBeUndefined();
     await expect(access(path.join(managementPath, 'incomplete'))).resolves.toBeUndefined();
+  });
+
+  it.each([false, true])('最終 schema 検査の失敗は marker を保持し、停止未確認=%s なら排他も保持する', async stopUnconfirmed => {
+    const { root, managementPath, options } = await fixture();
+    await writeFile(path.join(root, 'source.md'), '# Source\n\ncontent');
+    const files = { ...DEFAULT_CONFIG.files, sources: ['source.md'], respectGitignore: false };
+    const prepared = await prepareSynchronousSources({ root, files, forbiddenPath: path.join(root, '.search-docs', 'index') });
+    const order: string[] = [];
+    let sections: { id: string; documentPath: string; documentHash: string }[] = [];
+    const engine = {
+      connect: vi.fn(async () => { order.push('connect'); }),
+      addSections: vi.fn(async (input: typeof sections) => { sections = input; return { count: input.length }; }),
+      getSectionById: vi.fn(async (id: string) => ({ section: sections.find(item => item.id === id) })),
+      verifyInitialization: vi.fn(async () => {
+        order.push('verify');
+        await expect(access(path.join(managementPath, 'incomplete'))).resolves.toBeUndefined();
+        throw new Error('injected schema verification failure');
+      }),
+      disconnect: vi.fn(async () => {
+        order.push('stop');
+        if (stopUnconfirmed) throw new UnconfirmedProcessStopError(new Error('injected EPERM'));
+      }),
+    } as unknown as DBEngine;
+    await expect(runRebuildTransaction({
+      ...options, prepare: async () => prepared, clear: async () => {},
+      rebuild: async value => indexSynchronousSources({ prepared: value, engine, storage: new FileStorage({ basePath: path.join(root, '.search-docs', 'documents') }), indexing: DEFAULT_CONFIG.indexing }),
+    })).rejects.toThrow(stopUnconfirmed ? /停止を確認できません/ : /schema verification failure/);
+    expect(order).toEqual(['connect', 'verify', 'stop']);
+    await expect(access(path.join(managementPath, 'incomplete'))).resolves.toBeUndefined();
+    if (stopUnconfirmed) await expect(access(path.join(managementPath, 'exclusive'))).resolves.toBeUndefined();
+    else await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('準備が target 変更前に失敗すれば clear せず marker を作らない', async () => {

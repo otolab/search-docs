@@ -57,6 +57,38 @@ describe('強制修復の二段階確認', () => {
     // プレビューの解放のみ。破壊処理開始後の失敗では排他を保持する。
     expect(mocks.release).toHaveBeenCalledTimes(1);
   });
+  it('marker 前の readOnly 診断停止失敗は排他を解放し、原因を報告する', async () => {
+    await fixture();
+    mocks.release.mockClear();
+    mocks.disconnect.mockRejectedValueOnce(new Error('readOnly stop unconfirmed'));
+    await expect(executeForceRepair({ table: 'sections' })).rejects.toThrow('readOnly stop unconfirmed');
+    expect(mocks.mark).not.toHaveBeenCalled();
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+  it('readOnly 診断と停止の両失敗を報告して marker 前の排他を解放する', async () => {
+    await fixture();
+    mocks.release.mockClear();
+    mocks.probe.mockRejectedValueOnce(new Error('probe failed'));
+    mocks.disconnect.mockRejectedValueOnce(new Error('readOnly stop failed'));
+    let failure: unknown;
+    try { await executeForceRepair({ table: 'sections' }); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as Error).message).toContain('probe failed');
+    expect((failure as Error).message).toContain('readOnly stop failed');
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+  it('書込みと writable 停止が両方失敗すれば両原因と排他を保持する', async () => {
+    const token = await fixture();
+    mocks.recreate.mockRejectedValueOnce(new Error('write failed'));
+    mocks.disconnect.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('writable stop failed'));
+    let failure: unknown;
+    try { await executeForceRepair({ table: 'sections', confirm: token, backup: true, isolated: true }); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as Error).message).toContain('write failed');
+    expect((failure as Error).message).toContain('writable stop failed');
+    expect(mocks.complete).not.toHaveBeenCalled();
+    expect(mocks.release).toHaveBeenCalledTimes(1);
+  });
   it('再作成後の通常診断が失敗したら未完了のまま排他を保持する', async () => {
     const token = await fixture();
     mocks.diagnose.mockImplementation(async (_config, options) => {

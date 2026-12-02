@@ -770,7 +770,11 @@ class SearchDocsWorker:
             if method == "ping":
                 result = self.ping()
             elif method == "preflightModel":
-                result = self.preflight_model(identity_only=params.get('identityOnly') is True)
+                if 'snapshot' in params:
+                    result = self.preflight_snapshot(params['snapshot'])
+                else:
+                    result = self.preflight_model(identity_only=params.get('identityOnly') is True,
+                                                  expected_identity=params.get('expectedIdentity'))
             elif method == "verifyInitialization":
                 result = self.verify_initialization()
             elif method == "initModel":
@@ -867,7 +871,9 @@ class SearchDocsWorker:
 
     def init_model(self, reuse_prepared: bool = False) -> Dict[str, Any]:
         """設定された provider の初期化処理を選択する。"""
-        if not reuse_prepared or self._prepared_identity is None:
+        if reuse_prepared and self._prepared_identity is None:
+            raise RuntimeError('Prepared embedding identity is required')
+        if not reuse_prepared:
             provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
             if provider not in EMBEDDING_PROVIDERS:
                 raise RuntimeError(f'Unknown embedding provider: {provider}')
@@ -880,7 +886,48 @@ class SearchDocsWorker:
             self.init_tables()
         return self._prepared_model_result
 
-    def preflight_model(self, identity_only: bool = False) -> Dict[str, Any]:
+    def preflight_snapshot(self, snapshot) -> Dict[str, Any]:
+        """検証済み snapshot と現設定から adapter を構築し、通信せず DB を検査する。"""
+        if (not isinstance(snapshot, dict) or set(snapshot) != {'provider', 'model', 'digest', 'dimension'}
+                or not all(isinstance(snapshot.get(k), str) for k in ('provider', 'model', 'digest'))
+                or not snapshot['model'] or type(snapshot.get('dimension')) is not int or snapshot['dimension'] <= 0):
+            raise RuntimeError('Invalid prepared embedding identity')
+        provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
+        configured_dim = next((int(arg.split('=', 1)[1]) for arg in sys.argv[1:]
+                               if arg.startswith('--embedding-dimension=')), None)
+        # builtin の従来仕様は /health の次元を設定値より優先する。
+        if snapshot['provider'] != 'builtin' and configured_dim is not None and snapshot['dimension'] != configured_dim:
+            raise RuntimeError('Prepared embedding identity does not match configuration')
+        if provider == 'openai-compatible':
+            self._preflight_identity_only = True
+            try:
+                EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+            finally:
+                self._preflight_identity_only = False
+            if self._prepared_identity != snapshot:
+                raise RuntimeError('Prepared embedding identity does not match configuration')
+        else:
+            from embedding import create_embedding_model
+            if provider not in ('', 'builtin', 'ollama-compat'):
+                raise RuntimeError('Prepared embedding identity does not match configuration')
+            if snapshot['provider'] == 'builtin' and provider in ('', 'builtin') and snapshot['digest'] == '':
+                pass
+            elif snapshot['provider'] == 'ollama' and provider in ('', 'ollama-compat'):
+                requested = os.environ.get('SEARCH_DOCS_EMBEDDING_MODEL') or os.environ.get('EMBEDDING_MODEL')
+                tag = requested if requested and ':' in requested else f'{requested}:latest'
+                if not requested or snapshot['model'] not in (requested, tag) or not snapshot['digest']:
+                    raise RuntimeError('Prepared embedding identity does not match configuration')
+            else:
+                raise RuntimeError('Prepared embedding identity does not match configuration')
+            self.vector_dimension = snapshot['dimension']
+            self.embedding_model = create_embedding_model(self.embedding_url, self.vector_dimension, model=snapshot['model'])
+            if snapshot['provider'] == 'ollama':
+                self.embedding_model.model_digest = snapshot['digest']
+            self._prepared_identity = dict(snapshot)
+            self._prepared_model_result = {'success': True, 'model_name': snapshot['model'], 'dimension': snapshot['dimension']}
+        return self._diagnose_prepared_model()
+
+    def preflight_model(self, identity_only: bool = False, expected_identity=None) -> Dict[str, Any]:
         """embedding 設定と既存 DB を、書き込みなしで検査する。"""
         provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
         if provider not in EMBEDDING_PROVIDERS:
@@ -890,12 +937,14 @@ class SearchDocsWorker:
             EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
         finally:
             self._preflight_identity_only = False
+        if expected_identity is not None and self._prepared_identity != expected_identity:
+            raise RuntimeError('Embedding endpoint identity changed since preparation; reconnect after checking configuration')
         return self._diagnose_prepared_model()
 
     def verify_initialization(self) -> Dict[str, Any]:
-        """初期化後の必須 table / schema / identity を read-only で再確認する。"""
+        """現在の worker で必須 table / schema / identity を非変更で再確認する。"""
         if self._prepared_identity is None:
-            self.preflight_model()
+            raise RuntimeError('Prepared embedding identity is required for verification')
         result = self._diagnose_prepared_model()
         if not result['coreReady'] or result['requiresInitialization']:
             raise RuntimeError('DB 初期化後の必須 table / schema / identity 検証に失敗しました')
@@ -1966,6 +2015,7 @@ def main():
         preparation = SearchDocsWorker.__new__(SearchDocsWorker)
         preparation.embedding_url = preparation._get_embedding_url()
         EMBEDDING_PROVIDERS[provider](preparation, prepare_only=True)
+        print(json.dumps(preparation._prepared_identity), flush=True)
         return
 
     db_path = SearchDocsWorker._get_db_path()

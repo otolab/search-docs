@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import { ConfigLoader } from '@search-docs/config';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock } from '@search-docs/db-engine';
 import { assertPurgeSourcesOutsideIndex, diagnoseStrictConfig } from '@search-docs/server';
 import { validateRebuildLayout } from '../../utils/rebuild-layout.js';
 
@@ -29,6 +29,8 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
   const lease = await lock.acquireExclusive({ requireComplete: true });
   let retainLock = false;
   let incomplete = false;
+  let operationFailed = false;
+  let operationFailure: unknown;
   try {
     const checked = await validateRebuildLayout({ projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath });
     if (JSON.stringify(checked) !== JSON.stringify(layout)) throw new Error('保存先が検査後に変わりました');
@@ -40,6 +42,8 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
     await diagnoseStrictConfig(config, { skipTable: table, maintenanceLease: lease });
     const diagnostic = new DBEngine({ dbPath: checked.indexPath, readOnly: true, maintenanceLease: lease });
     let selectedError = '';
+    let diagnosticFailure: unknown;
+    let diagnosticFailed = false;
     try {
       await diagnostic.connect({ skipInitModel: true });
       for (const name of tables) {
@@ -52,37 +56,64 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
         }
       }
       if (table === 'sections') await diagnostic.checkRepairDimension(config.indexing.vectorDimension);
-    } finally {
-      await diagnostic.disconnect().catch(error => { retainLock = true; throw error; });
+    } catch (error) {
+      diagnosticFailed = true;
+      diagnosticFailure = error;
     }
+    try {
+      await diagnostic.disconnect();
+    } catch (error) {
+      if (diagnosticFailed) throw new AggregateError([diagnosticFailure, error], `診断と停止に失敗しました: ${String(diagnosticFailure)}; ${String(error)}`);
+      throw error;
+    }
+    if (diagnosticFailed) throw diagnosticFailure;
     const confirmation = createHash('sha256').update(JSON.stringify({ actualRoot, layout: checked, config, table, device: targetStat.dev, inode: targetStat.ino })).digest('hex');
     if (!options.confirm) {
       console.log(`対象: ${checked.indexPath} / ${table}\n読み取りエラー: ${selectedError}\nこのテーブルの全行が失われます。一時的な読み取り障害の可能性があります。読めないキーの安全性は確認できません。\n全 server・旧版・直接アクセスを停止し、index と documents をバックアップしてください。非協調プロセスの停止とバックアップの存在は自動確認できません。\n実行時は --confirm ${confirmation} --backup --isolated を指定してください。`);
-      return;
+    } else {
+      if (options.confirm !== confirmation) throw new Error('プレビュー後に対象または設定が変わりました。再度プレビューしてください');
+      incomplete = true;
+      await lease.markIncomplete();
+      const writable = new DBEngine({
+        dbPath: checked.indexPath,
+        readOnly: false,
+        maintenancePath: lock.managementPath,
+        writeAdmissionOwner: true,
+      });
+      let writableFailed = false;
+      let writableFailure: unknown;
+      try {
+        await writable.connect({ skipInitModel: true });
+        await writable.recreateRepairTable(table, config.indexing.vectorDimension);
+      } catch (error) {
+        writableFailed = true;
+        writableFailure = error;
+      }
+      try { await writable.disconnect(); }
+      catch (error) {
+        retainLock = true;
+        if (writableFailed) throw new AggregateError([writableFailure, error], `書込みと停止に失敗しました: ${String(writableFailure)}; ${String(error)}`);
+        throw error;
+      }
+      if (writableFailed) throw writableFailure;
+      await diagnoseStrictConfig(config, { maintenanceLease: lease });
+      await lease.complete();
+      incomplete = false;
+      console.log(`${table} を再作成し、通常診断に合格しました。必要に応じて再インデックスしてください。`);
     }
-    if (options.confirm !== confirmation) throw new Error('プレビュー後に対象または設定が変わりました。再度プレビューしてください');
-    incomplete = true;
-    await lease.markIncomplete();
-    const writable = new DBEngine({
-      dbPath: checked.indexPath,
-      readOnly: false,
-      maintenancePath: lock.managementPath,
-      writeAdmissionOwner: true,
-    });
-    try {
-      await writable.connect({ skipInitModel: true });
-      await writable.recreateRepairTable(table, config.indexing.vectorDimension);
-    } finally {
-      await writable.disconnect().catch(error => { retainLock = true; throw error; });
-    }
-    await diagnoseStrictConfig(config, { maintenanceLease: lease });
-    await lease.complete();
-    incomplete = false;
-    console.log(`${table} を再作成し、通常診断に合格しました。必要に応じて再インデックスしてください。`);
   } catch (error) {
-    if (incomplete || error instanceof UnconfirmedProcessStopError) retainLock = true;
-    throw error;
-  } finally {
-    if (!retainLock) await lease.release();
+    if (incomplete) retainLock = true;
+    operationFailed = true;
+    operationFailure = error;
   }
+  if (!retainLock) {
+    try { await lease.release(); }
+    catch (releaseError) {
+      operationFailure = operationFailed
+        ? new AggregateError([operationFailure, releaseError], `保守操作と排他解放に失敗しました: ${String(operationFailure)}; ${String(releaseError)}`)
+        : releaseError;
+      operationFailed = true;
+    }
+  }
+  if (operationFailed) throw operationFailure;
 }

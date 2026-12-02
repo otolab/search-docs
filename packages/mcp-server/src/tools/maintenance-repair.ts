@@ -4,7 +4,7 @@
  */
 
 import * as path from 'path';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock, hasUnconfirmedWritableProcessStop } from '@search-docs/db-engine';
 import { diagnoseStrictConfig } from '@search-docs/server';
 import { getStateErrorMessage } from '../state.js';
 import type { ToolRegistrationContext, RegisteredTool } from './types.js';
@@ -81,8 +81,8 @@ export function registerMaintenanceRepairTool(context: ToolRegistrationContext):
         try {
           await diagnoseStrictConfig(systemState.config);
         } catch (error) {
-          if (error instanceof UnconfirmedProcessStopError) retainRegistration = true;
-          throw new Error(`修復前の診断に失敗しました: ${String(error)}。データをバックアップし、CLI の強制修復手順を確認してください。`);
+          if (hasUnconfirmedWritableProcessStop(error)) retainRegistration = true;
+          throw new Error(`修復前の診断に失敗しました: ${String(error)}。データをバックアップし、CLI の強制修復手順を確認してください。`, { cause: error });
         }
         const dbEngine = context.getDbEngine?.();
         if (dbEngine) {

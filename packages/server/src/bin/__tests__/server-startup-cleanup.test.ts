@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { main } from '../server.js';
+import { ReadOnlyProcessStopError } from '@search-docs/db-engine';
 
 const mocks = vi.hoisted(() => ({
   resolveConfig: vi.fn(),
@@ -8,7 +9,6 @@ const mocks = vi.hoisted(() => ({
   dbEngineDisconnect: vi.fn(),
   dbEngineReleaseStorageRegistration: vi.fn(),
   dbEngineRetainStorageRegistration: vi.fn(),
-  UnconfirmedProcessStopError: class extends Error {},
   embeddingServerConstructor: vi.fn(),
   searchServerConstructor: vi.fn(),
   jsonRpcConstructor: vi.fn(),
@@ -36,10 +36,10 @@ vi.mock('@search-docs/config', () => ({
 vi.mock('@search-docs/storage', () => ({
   FileStorage: vi.fn(),
 }));
-vi.mock('@search-docs/db-engine', () => ({
+vi.mock('@search-docs/db-engine', async importOriginal => ({
+  ...await importOriginal<typeof import('@search-docs/db-engine')>(),
   DBEngine: mocks.dbEngineConstructor,
   strictMaintenanceLock: mocks.strictMaintenanceLock,
-  UnconfirmedProcessStopError: mocks.UnconfirmedProcessStopError,
 }));
 vi.mock('../../index.js', () => ({
   SearchDocsServer: mocks.searchServerConstructor,
@@ -145,19 +145,21 @@ describe('server startup cleanup', () => {
     expect(process.listenerCount('SIGTERM')).toBe(beforeSigtermListeners);
   });
 
-  it.each(['stop', 'registration'] as const)('classifies diagnostic %s failure at startup', async mode => {
-    const failure = mode === 'stop' ? new mocks.UnconfirmedProcessStopError('diagnosis and stop failed') : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+  it.each(['stop', 'nested-stop', 'registration'] as const)('classifies diagnostic %s failure at startup', async mode => {
+    const stop = new ReadOnlyProcessStopError(new Error('stop failed'));
+    const failure = mode === 'stop' ? stop : mode === 'nested-stop' ? new Error('wrapper', { cause: new AggregateError([new Error('diagnosis failed'), stop]) }) : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
     mocks.diagnoseStrictConfig.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     await main();
     expect(log).toHaveBeenCalledWith('Failed to start server:', failure);
-    expect(mocks.dbEngineRetainStorageRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 1 : 0);
-    expect(mocks.releaseRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    expect(mocks.dbEngineRetainStorageRegistration).not.toHaveBeenCalled();
+    expect(mocks.releaseRegistration).toHaveBeenCalledOnce();
     expect(process.exitCode).toBe(1);
   });
 
-  it.each(['stop', 'registration'] as const)('classifies diagnostic %s failure on HTTP promotion', async mode => {
-    const failure = mode === 'stop' ? new mocks.UnconfirmedProcessStopError('diagnosis and stop failed') : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+  it.each(['stop', 'nested-stop', 'registration'] as const)('classifies diagnostic %s failure on HTTP promotion', async mode => {
+    const stop = new ReadOnlyProcessStopError(new Error('stop failed'));
+    const failure = mode === 'stop' ? stop : mode === 'nested-stop' ? new Error('wrapper', { cause: new AggregateError([new Error('diagnosis failed'), stop]) }) : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
     mocks.diagnoseStrictConfig.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
     let promote!: () => Promise<void>;
     let unsafe!: (error: unknown) => void;
@@ -177,11 +179,23 @@ describe('server startup cleanup', () => {
       unsafe(failure);
       await vi.waitFor(() => expect(embeddingServer.stop).toHaveBeenCalled());
       expect(log).toHaveBeenCalledWith('安全性を確認できないためサービスを停止します:', failure);
-      expect(mocks.releaseRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+      expect(mocks.releaseRegistration).toHaveBeenCalledOnce();
+      expect(mocks.dbEngineRetainStorageRegistration).not.toHaveBeenCalled();
     } finally {
       for (const listener of process.listeners('SIGINT')) if (!beforeInt.includes(listener)) process.removeListener('SIGINT', listener);
       for (const listener of process.listeners('SIGTERM')) if (!beforeTerm.includes(listener)) process.removeListener('SIGTERM', listener);
     }
+  });
+
+  it('releases writable registration when cleanup fails only on a readOnly child', async () => {
+    const stop = new ReadOnlyProcessStopError(new Error('readonly stop failed'));
+    mocks.diagnoseStrictConfig.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('startup validation failed'));
+    mocks.dbEngineDisconnect.mockRejectedValueOnce(stop);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await main();
+    expect(mocks.releaseRegistration).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith('Failed to clean up after server startup failure:', expect.objectContaining({ errors: [stop] }));
+    expect(process.exitCode).toBe(1);
   });
 
   it('retains registration when the database worker stop is unconfirmed', async () => {

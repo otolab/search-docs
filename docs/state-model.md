@@ -45,24 +45,30 @@ MCPサーバは**SearchDocsServerをin-processで直接保持**します。HTTP�
 
 ## 保存先の協調ロック
 
-標準配置の `.search-docs-maintenance` は、同じ保存先を使う search-docs プロセス間で共有利用、初期化、破壊的保守を調停する。起動時に cache が空なら shared 登録前に排他を取り、marker 下で初期化する。既存 cache は DB worker を開く前に shared 登録し、DB 構造を read-only で確認する。初期化中の DB、identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。
+複数の search-docs サーバは疎結合で、それぞれ自身の整合性と失敗からの復帰を管理する。他サーバを kill / fence したり、その後始末を引き受けたりしない。通常の write / index は heartbeat で選ばれた singleton writer が行い、例外的保守・構造変更は独立した保守 lock と `UNSTABLE` で制御する。
+
+**readOnly:** 検索や診断の readOnly 利用に保守 lock・shared 登録は不要であり、外部保守を排除することも前提としない。並行変更中に読み取りが失敗することは許容し、DB の安全性は LanceDB の性質を信頼する。readOnly worker は DB を作成・修復せず、未存在・通常ディレクトリでない index は開かない。停止や cleanup の失敗は報告するが、readOnly child の停止未確認を理由に writer と同じ保護を維持したり、maintenance を阻止したりしない。停止未確認から子の生存を推測せず、自動 SIGKILL しない。
+
+標準配置の `.search-docs-maintenance` は、書込み可能な通常 worker、初期化、破壊的保守を調停する。cache が空なら shared 登録前に排他を取り、marker 下で初期化する。既存 cache は書込み可能 worker を開く前に shared 登録し、DB 構造を非変更で確認する。切替中に完成した既存候補は read-only worker でも診断するが、診断自体に登録は不要。初期化中の DB、identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。
 
 | 状態 | 取得・作成する処理 | 保護するもの | 残った場合 |
 |------|--------------------|--------------|------------|
 | `gate` | shared 登録または exclusive 取得の短時間取得 | `users` 登録と `exclusive` 取得の競合を防ぐ | 自動解除せず、通常利用と保守を拒否する |
-| `users/<UUID>` | DB を読む通常サービスの接続時に登録 | 利用中に bootstrap / 破壊的保守が始まらないようにする | `exclusive` は登録が残る間 busy を返す |
-| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 初期化・破壊的変更中に通常利用や別の初期化が始まらないようにする | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
-| `incomplete` | 初期化・変更より前に fsync して作成 | 中断状態の DB を通常利用・writer 選挙へ渡さない | 通常利用を拒否する `UNSTABLE` ラッチ。状態確認なしに削除しない |
+| `users/<UUID>` | 書込み可能な通常 worker の接続時に登録 | 変更可能な worker と bootstrap / 破壊的保守の競合を制御する | `exclusive` は登録が残る間 busy を返す。readOnly は登録しない |
+| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 初期化・破壊的変更と通常 write / 別の初期化を制御する | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
+| `incomplete` | 初期化・変更より前に fsync して作成 | 中断状態の DB を通常 writer・初期化へ渡さない | write を拒否する `UNSTABLE` ラッチ。状態確認なしに削除しない |
 
-新規 bootstrap は `users` が空のときだけ `exclusive` を取得する。すでに DB を使うプロセスがあれば busy を返す。並列 bootstrap は先行処理の完了を最大30秒待ち、排他解除後に DB を読み直す。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。
+新規 bootstrap は `users` が空のときだけ `exclusive` を取得する。書込み可能 worker の登録があれば busy を返す。並列 bootstrap は先行処理の完了を最大30秒待ち、排他解除後に DB を読み直す。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。
 
-管理領域と `gate` / `users` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。`incomplete` は DB の read-only 検証後に削除してから、管理領域を fsync する。同期結果が不明なら marker または lock を残す側に倒す。
+管理領域と `gate` / `users` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。bootstrap は書込み可能 worker で初期化後に schema / identity を非変更検査し、worker の停止確認後に marker を削除する。その後 shared 登録し、現在の endpoint と DB を再照合する。recreate は section の読み戻しと元文書の再確認に加え、書込み可能 worker で schema / identity を非変更検査し、停止確認してから完了する。これらは別の read-only worker による再 open ではない。CLI / MCP の purge は index 内容を削除後、空 DB を再初期化する際の schema / identity 検査を実行して worker を停止する。recreate と同じ section / source 再確認は行わない。汎用再構築 transaction の callback は必要な検査と worker 停止を完了してから戻る責任を持つ。完了前の検査失敗では marker を保持し、変更可能な worker の停止未確認では排他も保持する。readOnly 診断 child の停止未確認だけを理由には排他を保持しない。shared 後の endpoint 再照合失敗では接続を拒否するが、完了済み DB に marker を再作成しない。同期結果が不明なら marker または lock を残す側に倒す。
+
+OpenAI 互換の shared 後の identity は現在の URL・モデル設定に由来し、URL 背後のモデル実体の不変性や endpoint の可用性を保証しない。準備済み snapshot を再利用し、実際の write / 検索時に endpoint が失敗すればその処理の失敗として扱う。builtin / Ollama では最終 identity 照合に必要な通信を行う。
 
 通常 write が `UNSTABLE` に拒否された writer は監視・索引処理を止める。処理中の IndexRequest は `failed` にせず `processing` のまま残し、安定後に再選出された writer が `pending` に戻して再処理する。周期 optimize / pruning は通常 write の一部で、独立した `UNSTABLE` 遷移は行わない。
 
 `bootstrap` や永続 `write-admission` lock のような別状態は作らない。`exclusive` と `incomplete` が担う排他・停止後の安全ラッチと重なり、強制終了時に追加の残存物と復旧手順を増やすためである。旧版の `admission` ディレクトリは現行版では参照しない。
 
-SIGKILL、電源断、kernel crash で残った lock / marker は自動回収しない。管理領域の所在、停止中のプロセスと Python 子プロセス、保存先を確認して手動復旧する手順は利用者向けガイドを参照する。
+SIGKILL、電源断、kernel crash で残った lock / marker は自動回収しない。手動復旧時は管理領域、変更可能なプロセスと保存先を確認する。現行の破壊的 CLI コマンドには別途、全アクセス停止などを利用者に確認させる条件があり、readOnly の協調モデル自体がそれを必須とするわけではない。詳細は利用者向けガイドを参照する。
 
 ## 各状態の詳細
 

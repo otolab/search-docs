@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import { UnconfirmedProcessStopError, type DBEngine } from '@search-docs/db-engine';
+import { UnconfirmedProcessStopError, hasUnconfirmedWritableProcessStop, type DBEngine } from '@search-docs/db-engine';
 import type { FilesConfig, IndexingConfig } from '@search-docs/types';
 import type { FileStorage } from '@search-docs/storage';
 import { braceExpand } from 'minimatch';
@@ -95,9 +95,15 @@ export async function indexSynchronousSources(options: {
     if (JSON.stringify(current.sources.map(s => [s.path, s.hash])) !== JSON.stringify(options.prepared.sources.map(s => [s.path, s.hash]))) {
       throw new Error('索引化中に対象文書が変更されました');
     }
+    // 書込み可能 worker による非変更検査。停止と呼出し元の complete より前に実施する。
+    await options.engine.verifyInitialization();
   } catch (error) { failure = error; }
   try { await options.engine.disconnect(); } catch (error) {
-    throw new UnconfirmedProcessStopError(failure ? new AggregateError([failure, error], '索引化と DB の停止に失敗しました') : error);
+    const combined = failure ? new AggregateError([failure, error], '索引化と DB の cleanup に失敗しました') : error;
+    if (hasUnconfirmedWritableProcessStop(combined) && !(combined instanceof UnconfirmedProcessStopError)) {
+      throw new UnconfirmedProcessStopError(combined);
+    }
+    throw combined;
   }
   if (failure) throw failure instanceof Error ? failure : new Error('索引化に失敗しました', { cause: failure });
 }

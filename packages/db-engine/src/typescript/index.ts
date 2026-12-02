@@ -6,7 +6,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { stopProcessTree } from './process-tree.js';
-import { acquireStandardStorageRegistration, MaintenanceLock, StorageInUseError, type ExclusiveMaintenance } from './maintenance-lock.js';
+import { MaintenanceLock, StorageInUseError, type ExclusiveMaintenance } from './maintenance-lock.js';
 import { assertWriteAdmitted, deactivateUnstableOwner, isUnstableOwner, isWriteAdmissionOpen } from './write-admission.js';
 
 /** DB 子プロセスの停止を確認できず、保護登録または保守の排他を維持する必要がある。 */
@@ -16,6 +16,56 @@ export class UnconfirmedProcessStopError extends Error {
     super(`DB 子プロセスの停止を確認できません: ${detail}`, { cause });
     this.name = 'UnconfirmedProcessStopError';
   }
+}
+
+/** readOnly child の停止未確認は書込み保護の保持理由にならない。 */
+export class ReadOnlyProcessStopError extends UnconfirmedProcessStopError {
+  constructor(cause: unknown) {
+    super(cause);
+    this.name = 'ReadOnlyProcessStopError';
+  }
+}
+
+/** 複合エラー内の実際の停止未確認を検出する。登録 cleanup の失敗とは区別する。 */
+export function hasUnconfirmedProcessStop(error: unknown): boolean {
+  const pending: unknown[] = [error];
+  const seen = new Set<unknown>();
+  while (pending.length) {
+    const current = pending.pop();
+    if (!(current instanceof Error) || seen.has(current)) continue;
+    if (current instanceof UnconfirmedProcessStopError) return true;
+    seen.add(current);
+    if (current instanceof AggregateError) pending.push(...current.errors as unknown[]);
+    pending.push(current.cause);
+  }
+  return false;
+}
+
+/** cleanup の失敗が readOnly child の停止未確認だけであることを確認する。 */
+export function isOnlyReadOnlyProcessStop(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!(error instanceof Error) || seen.has(error)) return false;
+  seen.add(error);
+  if (error instanceof ReadOnlyProcessStopError) return !hasUnconfirmedWritableProcessStop(error.cause);
+  if (error instanceof AggregateError) {
+    return error.errors.length > 0 && error.errors.every(item => isOnlyReadOnlyProcessStop(item, new Set(seen)));
+  }
+  return error.cause !== undefined && isOnlyReadOnlyProcessStop(error.cause, seen);
+}
+
+/** readOnly child の失敗を除き、複合エラー内の writable 停止未確認を検出する。 */
+export function hasUnconfirmedWritableProcessStop(error: unknown): boolean {
+  const pending: unknown[] = [error];
+  const seen = new Set<unknown>();
+  while (pending.length) {
+    const current = pending.pop();
+    if (!(current instanceof Error) || seen.has(current)) continue;
+    seen.add(current);
+    if (current instanceof ReadOnlyProcessStopError) { pending.push(current.cause); continue; }
+    if (current instanceof UnconfirmedProcessStopError) return true;
+    if (current instanceof AggregateError) pending.push(...current.errors as unknown[]);
+    pending.push(current.cause);
+  }
+  return false;
 }
 
 /**
@@ -37,6 +87,14 @@ function getPackageRoot(): string {
     // dist/の場合
     return path.dirname(currentDir);
   }
+}
+
+/** 停止未確認の readOnly child が親のイベントループを保持しないよう pipe を閉じる。 */
+function detachReadOnlyChild(child: ChildProcess): void {
+  child.unref();
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 interface PendingRequest {
@@ -102,17 +160,18 @@ export interface DBEngineOptions {
   /** transaction-based maintenance から管理 lock の配置を渡す。 */
   maintenancePath?: string;
 
-  /** 排他 lease を保持する保守処理から read-only 接続に渡す。 */
+  /** 保守処理の管理パス（readOnly 接続では lock を取得しない）。 */
   maintenanceLease?: ExclusiveMaintenance;
 
   /** 排他 lease を保持する保守処理からのみ指定する。 */
   writeAdmissionOwner?: boolean;
 }
 
-function cleanupFailure(error: unknown, cleanupError: unknown, message: string): AggregateError {
+function cleanupFailure(error: unknown, cleanupError: unknown, message: string): Error {
   const original = error instanceof Error ? error.message : String(error);
   const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-  return new AggregateError([error, cleanupError], `${message}: 元エラー: ${original}。cleanup: ${cleanup}`);
+  const combined = new AggregateError([error, cleanupError], `${message}: 元エラー: ${original}。cleanup: ${cleanup}`);
+  return hasUnconfirmedWritableProcessStop(combined) ? new UnconfirmedProcessStopError(combined) : combined;
 }
 
 async function withExclusiveRelease<T>(lease: ExclusiveMaintenance, operation: () => Promise<T>, retainExclusive: () => boolean = () => false): Promise<T> {
@@ -142,6 +201,7 @@ async function withExclusiveRelease<T>(lease: ExclusiveMaintenance, operation: (
 }
 
 interface EmbeddingModelResult { success: boolean; model_name: string; dimension: number }
+interface EmbeddingIdentity { provider: string; model: string; digest: string; dimension: number }
 interface InitializationPreflight extends EmbeddingModelResult {
   coreReady: boolean;
   requiresInitialization: boolean;
@@ -325,6 +385,7 @@ interface PerformanceLog {
 export class DBEngine extends EventEmitter {
   private worker: ChildProcess | null = null;
   private workerGroups = new Set<ChildProcess>();
+  private diagnosticGroups = new Set<ChildProcess>();
   private disconnectPromise: Promise<void> | null = null;
   private stopGeneration = 0;
   private diagnosticRunning = false;
@@ -336,7 +397,9 @@ export class DBEngine extends EventEmitter {
   private storageRegistrationRelease: (() => Promise<void>) | null = null;
   private retainStorageRegistration = false;
   private initializedModel: EmbeddingModelResult | null = null;
+  private preparedSnapshot: EmbeddingIdentity | undefined;
   private connectionOperation: Promise<void> | null = null;
+  private initializationOperation: Promise<EmbeddingModelResult> | null = null;
   private unstableLeaseActive = false;
   private performanceCsvPath: string | null = null;
   private performanceCsvStream: fs.WriteStream | null = null;
@@ -353,7 +416,7 @@ export class DBEngine extends EventEmitter {
   private connectedPromise: Promise<void>;
   private resolveConnected!: () => void;
   private rejectConnected!: (error: Error) => void;
-  private connectionAttempted = false;
+  private connectedSettled = false;
 
   /**
    * 接続状態を取得
@@ -393,11 +456,7 @@ export class DBEngine extends EventEmitter {
     this.memoryCheckIntervalMs = options.memoryCheckIntervalMs ?? 30000;
 
     // 接続完了を待機できるPromiseを作成
-    this.connectedPromise = new Promise((resolve, reject) => {
-      this.resolveConnected = resolve;
-      this.rejectConnected = reject;
-    });
-    void this.connectedPromise.catch(() => {});
+    this.connectedPromise = this.createConnectionPromise();
   }
 
   /**
@@ -405,6 +464,8 @@ export class DBEngine extends EventEmitter {
    */
   async connect(options?: { skipInitModel?: boolean }): Promise<void> {
     if (this.disconnectPromise) throw new Error('DBEngine の停止中は接続を開始できません');
+    if (this.connectionOperation) return this.connectionOperation;
+    if (this.initializationOperation) await this.initializationOperation;
     if (this.connectionOperation) return this.connectionOperation;
     const operation = this.connectWithLock(options);
     this.connectionOperation = operation;
@@ -420,11 +481,11 @@ export class DBEngine extends EventEmitter {
       if (this.worker && this.connectionState === 'ready') return;
       if (this.worker) return this.connectedPromise;
       this.resetConnectionPromiseIfNeeded();
-      this.connectionAttempted = true;
       this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
       try {
         await this.connectInternal({ skipInitModel: true });
       } catch (error) {
+        if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
         try { await this.disconnect(); }
         catch (stopError) { throw cleanupFailure(error, stopError, 'DB 接続と worker / 登録の cleanup に失敗しました'); }
         throw error;
@@ -436,21 +497,18 @@ export class DBEngine extends EventEmitter {
       if (this.worker && this.connectionState === 'ready') return;
       if (this.worker) return this.connectedPromise;
       this.resetConnectionPromiseIfNeeded();
-      this.connectionAttempted = true;
-      if (this.options.maintenanceLease) {
-        await this.options.maintenanceLease.assertActiveFor(this.getMaintenancePath());
-      } else {
-        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
-      }
       try {
         await this.assertReadableIndexDirectory();
         await this.connectInternal({ skipInitModel: true });
       } catch (error) {
+        const original = error instanceof Error ? error : new Error(String(error));
+        this.rejectConnected(original);
+        let failure: unknown = error;
         try { await this.disconnect(); }
-        catch (stopError) {
-          throw cleanupFailure(error, stopError, '読み取り専用 DB 接続と worker / 登録の cleanup に失敗しました');
-        }
-        throw error;
+        catch (stopError) { failure = cleanupFailure(error, stopError, '読み取り専用 DB 接続と worker の cleanup に失敗しました'); }
+        this.connectionState = 'error';
+        this.connectionError = failure instanceof Error ? failure : new Error(String(failure));
+        throw failure;
       }
       return;
     }
@@ -460,21 +518,20 @@ export class DBEngine extends EventEmitter {
         throw new Error('保守排他を確認できないため DB 接続を拒否しました');
       }
       this.resetConnectionPromiseIfNeeded();
-      this.connectionAttempted = true;
       return this.connectInternal(options);
     }
 
     if (this.worker && this.connectionState === 'ready') return;
     if (this.worker) return this.connectedPromise;
     this.resetConnectionPromiseIfNeeded();
-    this.connectionAttempted = true;
 
     if (this.options.readOnly) {
       try {
-        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
         await this.assertReadableIndexDirectory();
         await this.connectInternal({ skipInitModel: true, deferInitModel: true });
-        const preflight = await this.preflightInitialization();
+        const preflight = this.preparedSnapshot
+          ? await this.preflightInitialization(false, this.preparedSnapshot)
+          : await this.preflightInitialization();
         if (preflight.requiresInitialization || !preflight.coreReady || !preflight.success) {
           throw new Error('読み取り専用接続では初期化が必要な DB を開けません');
         }
@@ -485,12 +542,12 @@ export class DBEngine extends EventEmitter {
         this.connectionState = 'error';
         this.connectionError = error instanceof Error ? error : new Error(String(error));
         this.rejectConnected(this.connectionError);
-        try {
-          await this.disconnect();
-        } catch (stopError) {
-          throw cleanupFailure(error, stopError, '読み取り専用 DB 接続と worker / 登録の cleanup に失敗しました');
-        }
-        throw error;
+        let failure: unknown = error;
+        try { await this.disconnect(); }
+        catch (stopError) { failure = cleanupFailure(error, stopError, '読み取り専用 DB 接続と worker の cleanup に失敗しました'); }
+        this.connectionState = 'error';
+        this.connectionError = failure instanceof Error ? failure : new Error(String(failure));
+        throw failure;
       }
     }
 
@@ -503,7 +560,7 @@ export class DBEngine extends EventEmitter {
 
     try {
       const generation = this.stopGeneration;
-      await this.prepareProvider();
+      this.preparedSnapshot = await this.prepareProvider();
       if (generation !== this.stopGeneration) throw new Error('provider 準備中に停止が要求されました');
       const lock = this.getMaintenanceLock();
       let recheckedAfterExclusive = false;
@@ -537,7 +594,8 @@ export class DBEngine extends EventEmitter {
           }
         }
 
-        const preflight = await this.preflightInitialization();
+        // 現在の identity と DB を照合する。OpenAI 互換の identity は設定由来で可用性を保証しない。
+        const preflight = await this.preflightInitialization(true, undefined, this.preparedSnapshot);
         if (!preflight.requiresInitialization) {
           if (!preflight.coreReady || !preflight.success) {
             throw new Error('shared 登録後に DB 状態が変わりました。初期化をやり直してください');
@@ -554,6 +612,7 @@ export class DBEngine extends EventEmitter {
       this.connectionState = 'error';
       this.connectionError = error instanceof Error ? error : new Error(String(error));
       this.rejectConnected(this.connectionError);
+      if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
       try {
         await this.disconnect();
       } catch (stopError) {
@@ -569,14 +628,15 @@ export class DBEngine extends EventEmitter {
     return await withExclusiveRelease(lease, async () => {
       // 切替中に他者が初期化した場合、owner 内では worker を起動しない。
       if (!await this.isIndexDirectoryEmpty()) return true;
+      if (!this.preparedSnapshot) throw new Error('Prepared embedding identity is required for bootstrap');
       await lease.markIncomplete();
       this.unstableLeaseActive = true;
       let operationError: unknown;
       let failed = false;
       try {
         await this.connectInternal({ skipInitModel: true, deferInitModel: true });
-        // 重い embedding probe は排他前に完了済み。ここでは endpoint identity のみ再確認する。
-        const preflight = await this.preflightInitialization(true);
+        // marker 下では検証済み snapshot を利用し、準備用ネットワーク通信を行わない。
+        const preflight = await this.preflightInitialization(false, this.preparedSnapshot);
         if (preflight.requiresInitialization) {
           await this.sendRequest('initModel', { reusePrepared: true });
           const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
@@ -614,25 +674,35 @@ export class DBEngine extends EventEmitter {
       maintenanceLease: undefined,
       writeAdmissionOwner: false,
     });
-    // connect 自身が失敗時の停止・登録 cleanup を行う。停止未確認なら登録を残す。
+    // 親の writable 登録下で診断するが、readOnly worker 自身は登録しない。
+    diagnostic.preparedSnapshot = this.preparedSnapshot;
+    // connect 自身が失敗時の worker cleanup を行う。
     await diagnostic.connect();
     await diagnostic.disconnect();
   }
 
-  private resetConnectionPromiseIfNeeded(): void {
-    if (!this.connectionAttempted) return;
-    this.connectedPromise = new Promise((resolve, reject) => {
-      this.resolveConnected = resolve;
-      this.rejectConnected = reject;
+  private createConnectionPromise(): Promise<void> {
+    this.connectedSettled = false;
+    const promise = new Promise<void>((resolve, reject) => {
+      this.resolveConnected = () => { this.connectedSettled = true; resolve(); };
+      this.rejectConnected = error => { this.connectedSettled = true; reject(error); };
     });
-    void this.connectedPromise.catch(() => {});
+    void promise.catch(() => {});
+    return promise;
+  }
+
+  private resetConnectionPromiseIfNeeded(): void {
+    if (!this.connectedSettled) return;
+    this.connectedPromise = this.createConnectionPromise();
   }
 
   private getMaintenancePath(): string {
+    const indexPath = path.resolve(this.options.dbPath);
+    const name = path.basename(indexPath);
     return this.options.maintenanceLock?.managementPath
       ?? this.options.maintenancePath
       ?? this.options.maintenanceLease?.managementPath
-      ?? path.join(path.dirname(path.resolve(this.options.dbPath)), '.search-docs-maintenance');
+      ?? path.join(path.dirname(indexPath), name === 'index' ? '.search-docs-maintenance' : `.${name}.search-docs-maintenance`);
   }
 
   private getMaintenanceLock(): MaintenanceLock {
@@ -652,7 +722,7 @@ export class DBEngine extends EventEmitter {
   }
 
   /** DB worker を構築せず、endpoint の準備を bootstrap 排他より先に確認する。 */
-  private async prepareProvider(): Promise<void> {
+  private async prepareProvider(): Promise<EmbeddingIdentity> {
     const packageRoot = getPackageRoot();
     const script = path.join(packageRoot, 'src/python/worker.py');
     const isDocker = process.env.IS_DOCKER === 'true';
@@ -661,15 +731,25 @@ export class DBEngine extends EventEmitter {
     if (this.options.embeddingUrl) args.push(`--embedding-url=${this.options.embeddingUrl}`);
     if (this.options.embeddingDimension) args.push(`--embedding-dimension=${this.options.embeddingDimension}`);
     try {
-      await promisify(execFile)(isDocker ? 'python' : 'uv', args, { env: this.embeddingEnvironment() });
+      const { stdout } = await promisify(execFile)(isDocker ? 'python' : 'uv', args, { env: this.embeddingEnvironment() });
+      const value: unknown = JSON.parse(stdout);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid prepared embedding identity');
+      const identity = value as Record<string, unknown>;
+      if (Object.keys(identity).sort().join(',') !== 'digest,dimension,model,provider'
+          || typeof identity.provider !== 'string' || typeof identity.model !== 'string' || !identity.model
+          || typeof identity.digest !== 'string' || typeof identity.dimension !== 'number'
+          || !Number.isInteger(identity.dimension) || identity.dimension <= 0) {
+        throw new Error('Invalid prepared embedding identity');
+      }
+      return identity as unknown as EmbeddingIdentity;
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr;
       throw new Error(`Embedding provider の準備に失敗しました: ${stderr || String(error)}`, { cause: error });
     }
   }
 
-  private async preflightInitialization(identityOnly = false): Promise<InitializationPreflight> {
-    return await this.sendRequest('preflightModel', identityOnly ? { identityOnly: true } : undefined) as InitializationPreflight;
+  private async preflightInitialization(identityOnly = false, snapshot?: EmbeddingIdentity, expectedIdentity?: EmbeddingIdentity): Promise<InitializationPreflight> {
+    return await this.sendRequest('preflightModel', snapshot ? { snapshot } : { identityOnly, expectedIdentity }) as InitializationPreflight;
   }
 
   private async assertReadableIndexDirectory(): Promise<void> {
@@ -724,8 +804,6 @@ export class DBEngine extends EventEmitter {
       // pingだけでなくモデル初期化の成否まで、すべての呼び出し元で共有する。
       return this.connectedPromise;
     }
-
-    this.connectionAttempted = true;
 
     // 接続開始
     this.connectionState = 'connecting';
@@ -1065,6 +1143,21 @@ export class DBEngine extends EventEmitter {
     });
   }
 
+  /** 保守対象を変更する前に provider を準備する。DB worker は起動しない。 */
+  async prepareEmbeddingForMaintenance(): Promise<EmbeddingModelResult> {
+    if (!this.options.writeAdmissionOwner || this.worker) throw new Error('保守用 provider 準備は worker 起動前に行ってください');
+    this.preparedSnapshot = await this.prepareProvider();
+    return { success: true, model_name: this.preparedSnapshot.model, dimension: this.preparedSnapshot.dimension };
+  }
+
+  /** 現 worker の準備済み identity で DB schema を非変更で確認する。 */
+  async verifyInitialization(): Promise<void> {
+    const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
+    if (!verification.coreReady || verification.requiresInitialization || !verification.success) {
+      throw new Error('DB の必須 table・schema・identity 検証に失敗しました');
+    }
+  }
+
   /**
    * モデルを初期化
    * connect後に明示的に呼び出す
@@ -1073,7 +1166,8 @@ export class DBEngine extends EventEmitter {
     if (this.initializedModel?.success) return this.initializedModel;
     if (this.options.readOnly) throw new Error('読み取り専用接続では DB を初期化できません');
     if (this.isWriteAdmissionOwner()) {
-      const result = await this.sendRequest('initModel') as EmbeddingModelResult;
+      if (this.preparedSnapshot) await this.preflightInitialization(false, this.preparedSnapshot);
+      const result = await this.sendRequest('initModel', this.preparedSnapshot ? { reusePrepared: true } : undefined) as EmbeddingModelResult;
       const verification = await this.sendRequest('verifyInitialization') as InitializationPreflight;
       if (!verification.coreReady || verification.requiresInitialization) {
         throw new Error('排他下での DB 初期化後に必須 table・schema・identity を確認できません');
@@ -1082,40 +1176,66 @@ export class DBEngine extends EventEmitter {
       return result;
     }
 
-    const generation = this.stopGeneration;
-    await this.prepareProvider();
-    if (generation !== this.stopGeneration) throw new Error('provider 準備中に停止が要求されました');
-    const current = await this.preflightInitialization();
-    if (!current.requiresInitialization) {
-      if (!current.coreReady || !current.success) throw new Error('DB 初期化状態を確認できません');
-      this.initializedModel = { success: current.success, model_name: current.model_name, dimension: current.dimension };
-      return this.initializedModel;
-    }
-
-    // 旧 worker を停止確認してから shared 登録を解放し、非原子的に排他へ切り替える。
-    await this.disconnect();
-    this.connectionState = 'initializing_model';
-    const lease = await this.getMaintenanceLock().acquireBootstrapExclusive();
-    const existingCandidate = await this.bootstrapUnderExclusive(lease);
+    if (this.initializationOperation) return await this.initializationOperation;
+    const operation = this.initModelWithTransition();
+    this.initializationOperation = operation;
     try {
-      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
-      if (existingCandidate) await this.diagnoseExistingUnderShared();
-      await this.connectInternal({ skipInitModel: true, deferInitModel: true });
-      const verified = await this.preflightInitialization() as InitializationPreflight & EmbeddingModelResult;
-      if (!verified.coreReady || verified.requiresInitialization || !verified.success) {
-        throw new Error('shared 登録後の DB 検証に失敗しました');
+      return await operation;
+    } finally {
+      if (this.initializationOperation === operation) this.initializationOperation = null;
+    }
+  }
+
+  private async initModelWithTransition(): Promise<EmbeddingModelResult> {
+    try {
+      // 進行中の接続と旧 worker の停止を競合させない。既存 waiter は置換しない。
+      if (this.connectionOperation) await this.connectionOperation;
+      if (this.initializedModel?.success) return this.initializedModel;
+      this.resetConnectionPromiseIfNeeded();
+      this.connectionState = 'initializing_model';
+      this.connectionError = null;
+      const generation = this.stopGeneration;
+      this.preparedSnapshot = await this.prepareProvider();
+      if (generation !== this.stopGeneration) throw new Error('provider 準備中に停止が要求されました');
+      const current = await this.preflightInitialization(false, this.preparedSnapshot);
+      if (!current.requiresInitialization) {
+        if (!current.coreReady || !current.success) throw new Error('DB 初期化状態を確認できません');
+        this.initializedModel = { success: current.success, model_name: current.model_name, dimension: current.dimension };
+        this.finishInitialization();
+        return this.initializedModel;
       }
-      this.initializedModel = { success: verified.success, model_name: verified.model_name, dimension: verified.dimension };
+
+      // 旧 worker を停止確認してから shared 登録を解放し、非原子的に排他へ切り替える。
+      await this.disconnect();
+      this.connectionState = 'initializing_model';
+      const lease = await this.getMaintenanceLock().acquireBootstrapExclusive();
+      const existingCandidate = await this.bootstrapUnderExclusive(lease);
+      try {
+        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
+        if (existingCandidate) await this.diagnoseExistingUnderShared();
+        await this.connectInternal({ skipInitModel: true, deferInitModel: true });
+        const verified = await this.preflightInitialization(true, undefined, this.preparedSnapshot) as InitializationPreflight & EmbeddingModelResult;
+        if (!verified.coreReady || verified.requiresInitialization || !verified.success) {
+          throw new Error('shared 登録後の DB 検証に失敗しました');
+        }
+        this.initializedModel = { success: verified.success, model_name: verified.model_name, dimension: verified.dimension };
+      } catch (error) {
+        if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
+        try { await this.disconnect(); }
+        catch (stopError) {
+          throw cleanupFailure(error, stopError, '初期化後の共有接続と worker / 登録の cleanup に失敗しました');
+        }
+        throw error;
+      }
+      if (!this.initializedModel) throw new Error('DB 初期化の結果を確認できません');
+      this.finishInitialization();
+      return this.initializedModel;
     } catch (error) {
-      try { await this.disconnect(); }
-      catch (stopError) {
-        throw cleanupFailure(error, stopError, '初期化後の共有接続と worker / 登録の cleanup に失敗しました');
-      }
+      this.connectionState = 'error';
+      this.connectionError = error instanceof Error ? error : new Error(String(error));
+      this.rejectConnected(this.connectionError);
       throw error;
     }
-    if (!this.initializedModel) throw new Error('DB 初期化の結果を確認できません');
-    this.finishInitialization();
-    return this.initializedModel;
   }
 
   private isWriteAdmissionOwner(): boolean {
@@ -1208,26 +1328,38 @@ export class DBEngine extends EventEmitter {
     this.stopPerformanceLogging();
     const worker = this.worker;
     const groups = [...this.workerGroups];
+    const diagnostics = [...this.diagnosticGroups];
     this.isReady = false;
     this.buffer = '';
     const stopping = (async () => {
       for (const group of groups) {
         try { await stopProcessTree(group); }
         catch (error) {
+          if (this.options.readOnly) {
+            detachReadOnlyChild(group);
+            throw new ReadOnlyProcessStopError(error);
+          }
           throw new UnconfirmedProcessStopError(error);
         }
         this.workerGroups.delete(group);
       }
       if (this.worker === worker) this.worker = null;
-      if (!this.retainStorageRegistration) {
+      const failures: unknown[] = [];
+      for (const group of diagnostics) {
+        try { await stopProcessTree(group); this.diagnosticGroups.delete(group); }
+        catch (error) { detachReadOnlyChild(group); failures.push(new ReadOnlyProcessStopError(error)); }
+      }
+      if (!this.retainStorageRegistration && this.storageRegistrationRelease) {
         try { await this.releaseStorageRegistration(); }
         catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(`Python worker 停止後の共有登録 cleanup に失敗しました: ${detail}`, { cause: error });
+          failures.push(new Error(`Python worker 停止後の共有登録 cleanup に失敗しました: ${detail}`, { cause: error }));
         }
       }
       this.connectionState = 'disconnected';
       this.connectionError = null;
+      if (failures.length === 1) throw failures[0];
+      if (failures.length) throw new AggregateError(failures, '診断 worker の停止または登録 cleanup に失敗しました');
     })();
     this.disconnectPromise = stopping;
     void stopping.then(() => { this.disconnectPromise = null; }, () => {});
@@ -1439,18 +1571,14 @@ export class DBEngine extends EventEmitter {
     this.diagnosticRunning = true;
     const generation = this.stopGeneration;
     let diagnosticChild: ChildProcess | undefined;
-    let release: (() => Promise<void>) | null = null;
+    let failed = false;
+    let failure: unknown;
+    let diagnosis!: {
+      version: number; complete: boolean; rowsRead: number; bytesRead: number;
+      candidates: Array<{ path: string; rootIds: string[]; rootCount: number }>; ambiguous: number; omitted: number;
+    };
     try {
-      const absoluteIndex = path.resolve(this.options.dbPath);
-      if (this.options.maintenanceLock) {
-        release = await this.options.maintenanceLock.acquireShared();
-      } else {
-        release = await acquireStandardStorageRegistration({
-          projectRoot: path.dirname(absoluteIndex),
-          indexPath: absoluteIndex,
-          documentsPath: path.join(path.dirname(absoluteIndex), 'documents'),
-        });
-      }
+      await this.assertReadableIndexDirectory();
       if (generation !== this.stopGeneration) throw new Error('診断開始中に停止が要求されました');
       const root = getPackageRoot();
       const script = path.join(root, 'src/python/duplicate_diagnostics.py');
@@ -1461,7 +1589,7 @@ export class DBEngine extends EventEmitter {
       const result = await new Promise<string>((resolve, reject) => {
         const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
         diagnosticChild = child;
-        this.workerGroups.add(child);
+        this.diagnosticGroups.add(child);
         let output = '';
         let errors = '';
         let settled = false;
@@ -1471,29 +1599,13 @@ export class DBEngine extends EventEmitter {
           clearTimeout(timer);
           if (error) reject(error); else resolve(output);
         };
-        const terminate = () => {
-          if (!child.pid) return;
-          try {
-            if (process.platform === 'win32') {
-              const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-              killer.on('error', () => child.kill('SIGKILL'));
-              killer.unref();
-            } else {
-              process.kill(-child.pid, 'SIGKILL');
-            }
-          } catch {
-            child.kill('SIGKILL');
-          }
-        };
         const timer = setTimeout(() => {
-          terminate();
           finish(new Error('重複候補の検査が時間制限を超えました。'));
         }, 30000);
         child.stdout.setEncoding('utf8');
         child.stdout.on('data', (chunk: string) => {
           output += chunk;
           if (Buffer.byteLength(output) > 1024 * 1024) {
-            terminate();
             finish(new Error('重複候補の検査結果が大きすぎます。'));
           }
         });
@@ -1509,18 +1621,25 @@ export class DBEngine extends EventEmitter {
           else finish(new Error(`重複候補の検査が終了しました (${code}): ${errors}`));
         });
       });
-      return JSON.parse(result) as {
-        version: number; complete: boolean; rowsRead: number; bytesRead: number;
-        candidates: Array<{ path: string; rootIds: string[]; rootCount: number }>; ambiguous: number; omitted: number;
-      };
-    } finally {
-      this.diagnosticRunning = false;
-      if (diagnosticChild) {
-        await stopProcessTree(diagnosticChild);
-        this.workerGroups.delete(diagnosticChild);
-      }
-      await release?.();
+      diagnosis = JSON.parse(result) as typeof diagnosis;
+    } catch (error) {
+      failed = true;
+      failure = error;
     }
+    this.diagnosticRunning = false;
+    if (diagnosticChild) {
+      try {
+        await stopProcessTree(diagnosticChild);
+        this.diagnosticGroups.delete(diagnosticChild);
+      } catch (error) {
+        detachReadOnlyChild(diagnosticChild);
+        const stopError = new ReadOnlyProcessStopError(error);
+        failure = failed ? cleanupFailure(failure, stopError, '重複診断と worker 停止に失敗しました') : stopError;
+        failed = true;
+      }
+    }
+    if (failed) throw failure;
+    return diagnosis;
   }
 
   /**

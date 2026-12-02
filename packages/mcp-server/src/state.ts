@@ -7,7 +7,7 @@ import { mkdir } from 'node:fs/promises';
 import { ConfigLoader, type ConfigDeprecation } from '@search-docs/config';
 import type { SearchDocsConfig, SearchDocsService } from '@search-docs/types';
 import { FileStorage } from '@search-docs/storage';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock, isOnlyReadOnlyProcessStop } from '@search-docs/db-engine';
 import { SearchDocsServer, WatcherProcess, EmbeddingServerProcess, prepareEmbeddingOptions, diagnoseStrictConfig, StrictSafetyError } from '@search-docs/server';
 
 /**
@@ -116,7 +116,6 @@ export async function createService(
   let watcherProcess: WatcherProcess | undefined;
   let startupEngine: DBEngine | undefined;
   let checkingSafety = true;
-  let diagnosticStopUnconfirmed = false;
   // 1. EmbeddingServerProcess検出・起動
   const embeddingServer = new EmbeddingServerProcess({
     embedding: config.indexing.embedding,
@@ -166,8 +165,7 @@ export async function createService(
 
     // 5. WatcherProcess初期化・接続
     watcherProcess = new WatcherProcess(config, storage, dbEngine, async () => {
-      try { await diagnoseStrictConfig(config); }
-      catch (error) { if (error instanceof UnconfirmedProcessStopError) diagnosticStopUnconfirmed = true; throw error; }
+      await diagnoseStrictConfig(config);
     }, error => {
       console.error('安全性を確認できないためサービスを停止します:', error);
       void stopService({
@@ -175,7 +173,7 @@ export async function createService(
         watcherProcess: watcherProcess!,
         dbEngine,
         embeddingServer,
-        releaseStorageRegistration: diagnosticStopUnconfirmed ? undefined : releaseStorageRegistration,
+        releaseStorageRegistration,
       }).catch(stopError => console.error('停止に失敗しました:', stopError));
     });
     service.setWatcherProcess(watcherProcess);
@@ -185,31 +183,34 @@ export async function createService(
     service.start();
     watcherProcess.start();
 
-    return { service, watcherProcess, dbEngine, embeddingServer, releaseStorageRegistration: async () => {
-      if (!diagnosticStopUnconfirmed) await releaseStorageRegistration?.();
-    } };
+    return { service, watcherProcess, dbEngine, embeddingServer, releaseStorageRegistration };
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) {
-      diagnosticStopUnconfirmed = true;
-      startupEngine?.retainStorageRegistrationOnDisconnect();
-    }
-    let stopped = !storageStarted && !diagnosticStopUnconfirmed;
+    let failure: unknown = error;
+    let stopped = !storageStarted;
     if (!storageStarted && startupEngine) {
-      try { await startupEngine.disconnect(); } catch { stopped = false; }
+      try { await startupEngine.disconnect(); } catch (stopError) {
+        stopped = isOnlyReadOnlyProcessStop(stopError);
+        failure = new AggregateError([failure, stopError], `起動と DB cleanup に失敗しました: ${String(failure)}; ${String(stopError)}`);
+      }
     }
     if (storageStarted) {
-      try {
-        if (watcherProcess) await watcherProcess.stop();
-        if (service) await service.stop();
-        stopped = true;
-      } catch (stopError) {
-        console.error('Failed to stop service after startup failure:', stopError);
+      stopped = true;
+      for (const stop of [() => watcherProcess?.stop(), () => service?.stop()]) {
+        try { await stop(); }
+        catch (stopError) {
+          if (!isOnlyReadOnlyProcessStop(stopError)) stopped = false;
+          console.error('Failed to stop service after startup failure:', stopError);
+          failure = new AggregateError([failure, stopError], `起動とサービス cleanup に失敗しました: ${String(failure)}; ${String(stopError)}`);
+        }
       }
     }
     embeddingServer.shutdown();
-    if (stopped) await releaseStorageRegistration?.();
-    if (checkingSafety) throw new StrictSafetyError(`診断に失敗しました: ${String(error)}。保存先を確認し、DB を読み取れない場合は CLI の maintenance force-repair のプレビューを確認してください。`, { cause: error });
-    throw error;
+    if (stopped) {
+      try { await releaseStorageRegistration?.(); }
+      catch (releaseError) { failure = new AggregateError([failure, releaseError], `起動と登録 cleanup に失敗しました: ${String(failure)}; ${String(releaseError)}`); }
+    }
+    if (checkingSafety) throw new StrictSafetyError(`診断に失敗しました: ${String(failure)}。保存先を確認し、DB を読み取れない場合は CLI の maintenance force-repair のプレビューを確認してください。`, { cause: failure });
+    throw failure;
   }
 }
 
@@ -219,19 +220,21 @@ export async function createService(
  * @param instances - サービスインスタンス群
  */
 export async function stopService(instances: ServiceInstances): Promise<void> {
-  let stopped = false;
-  try {
-    await instances.watcherProcess.stop();
-    stopped = true;
-  } finally {
-    try {
-      await instances.service.stop();
-      await instances.dbEngine.disconnect();
-      if (stopped) await instances.releaseStorageRegistration?.();
-    } finally {
-      instances.embeddingServer.shutdown();
+  let safeToRelease = true;
+  const errors: unknown[] = [];
+  for (const stop of [() => instances.watcherProcess.stop(), () => instances.service.stop(), () => instances.dbEngine.disconnect()]) {
+    try { await stop(); }
+    catch (error) {
+      errors.push(error);
+      if (!isOnlyReadOnlyProcessStop(error)) safeToRelease = false;
     }
   }
+  if (safeToRelease) {
+    try { await instances.releaseStorageRegistration?.(); } catch (error) { errors.push(error); }
+  }
+  try { instances.embeddingServer.shutdown(); } catch (error) { errors.push(error); }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, 'サービス停止または cleanup に失敗しました');
 }
 
 /**

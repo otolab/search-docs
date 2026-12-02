@@ -6,7 +6,7 @@ import { DBEngine } from '../index.js';
 import { MaintenanceLock } from '../maintenance-lock.js';
 
 describe('read-only index guard', () => {
-  it.each(['skip', 'normal', 'lease'] as const)('%s rejects missing index before worker start and releases its registration', async mode => {
+  it.each(['skip', 'normal', 'lease'] as const)('%s rejects missing index before worker start without creating it', async mode => {
     const root = await mkdtemp(path.join(tmpdir(), 'readonly-guard-'));
     const index = path.join(root, 'index');
     const lock = new MaintenanceLock(path.join(root, 'control'));
@@ -15,8 +15,13 @@ describe('read-only index guard', () => {
     const internal = engine as unknown as { connectInternal(): Promise<void> };
     const start = vi.spyOn(internal, 'connectInternal');
     try {
+      const waiter = engine.waitForConnection();
+      const rejected = expect(waiter).rejects.toThrow(/読み取り専用 index が存在しません/);
       await expect(engine.connect({ skipInitModel: mode !== 'normal' })).rejects.toThrow(/読み取り専用 index が存在しません/);
+      await rejected;
+      expect(engine.getConnectionState().state).toBe('error');
       expect(start).not.toHaveBeenCalled();
+      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow(/読み取り専用 index が存在しません/);
       await expect(access(index)).rejects.toMatchObject({ code: 'ENOENT' });
       if (lease) await lease.release();
       const exclusive = await lock.acquireExclusive();
@@ -39,6 +44,7 @@ describe('read-only index guard', () => {
     const start = vi.spyOn(internal, 'connectInternal');
     try {
       await expect(engine.connect({ skipInitModel: true })).rejects.toThrow(/not a regular directory/);
+      await expect(engine.diagnoseDuplicateSections()).rejects.toThrow(/not a regular directory/);
       expect(start).not.toHaveBeenCalled();
     } finally {
       start.mockRestore();
