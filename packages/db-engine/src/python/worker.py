@@ -253,7 +253,11 @@ class SearchDocsWorker:
             self._storage_was_nonempty = any(db_path_object.iterdir())
         except FileNotFoundError:
             self._storage_was_nonempty = False
-        Path(db_path).mkdir(parents=True, exist_ok=True)
+        if read_only:
+            if db_path_object.is_symlink() or not db_path_object.is_dir():
+                raise RuntimeError(f'Read-only index is not a regular directory: {db_path}')
+        else:
+            db_path_object.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self.read_only = read_only
         self.db = connect_lancedb(db_path)
@@ -766,11 +770,11 @@ class SearchDocsWorker:
             if method == "ping":
                 result = self.ping()
             elif method == "preflightModel":
-                result = self.preflight_model()
+                result = self.preflight_model(identity_only=params.get('identityOnly') is True)
             elif method == "verifyInitialization":
                 result = self.verify_initialization()
             elif method == "initModel":
-                result = self.init_model()
+                result = self.init_model(reuse_prepared=params.get('reusePrepared') is True)
             elif method == "addSections":
                 result = self.add_sections(params)
             elif method == "search":
@@ -861,12 +865,13 @@ class SearchDocsWorker:
         """接続確認"""
         return {"status": "ok"}
 
-    def init_model(self) -> Dict[str, Any]:
+    def init_model(self, reuse_prepared: bool = False) -> Dict[str, Any]:
         """設定された provider の初期化処理を選択する。"""
-        provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
-        if provider not in EMBEDDING_PROVIDERS:
-            raise RuntimeError(f'Unknown embedding provider: {provider}')
-        EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+        if not reuse_prepared or self._prepared_identity is None:
+            provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
+            if provider not in EMBEDDING_PROVIDERS:
+                raise RuntimeError(f'Unknown embedding provider: {provider}')
+            EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
         identity = self._prepared_identity
         if identity is None:
             raise RuntimeError('Embedding model identity could not be prepared')
@@ -875,12 +880,16 @@ class SearchDocsWorker:
             self.init_tables()
         return self._prepared_model_result
 
-    def preflight_model(self) -> Dict[str, Any]:
+    def preflight_model(self, identity_only: bool = False) -> Dict[str, Any]:
         """embedding 設定と既存 DB を、書き込みなしで検査する。"""
         provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
         if provider not in EMBEDDING_PROVIDERS:
             raise RuntimeError(f'Unknown embedding provider: {provider}')
-        EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+        self._preflight_identity_only = identity_only
+        try:
+            EMBEDDING_PROVIDERS[provider](self, prepare_only=True)
+        finally:
+            self._preflight_identity_only = False
         return self._diagnose_prepared_model()
 
     def verify_initialization(self) -> Dict[str, Any]:
@@ -944,10 +953,11 @@ class SearchDocsWorker:
         )
         if provider == 'ollama':
             embedding_model.model_digest = model_digest
-            vector = embedding_model.encode('search-docs readiness probe', self.vector_dimension)
-            if (len(vector) != self.vector_dimension or
-                    not all(np.isfinite(value) for value in vector)):
-                raise RuntimeError(f'Invalid embedding for {model_name}: expected {self.vector_dimension} finite values')
+            if not getattr(self, '_preflight_identity_only', False):
+                vector = embedding_model.encode('search-docs readiness probe', self.vector_dimension)
+                if (len(vector) != self.vector_dimension or
+                        not all(np.isfinite(value) for value in vector)):
+                    raise RuntimeError(f'Invalid embedding for {model_name}: expected {self.vector_dimension} finite values')
         self.embedding_model = embedding_model
         self._prepared_identity = {
             'provider': provider, 'model': model_name, 'digest': model_digest,
@@ -1066,10 +1076,11 @@ class SearchDocsWorker:
             try:
                 self.db.create_table(name, data=[identity])
             except ValueError:
-                # 別プロセスが同時に作成した場合も、必ず内容を照合する。
+                # 別プロセスが作成した場合は、その勝者の identity を照合する。
                 if name not in self.db.table_names():
                     raise
-            return
+            else:
+                return
         rows = self.db.open_table(name).to_arrow().to_pylist()
         if len(rows) != 1 or rows[0] != identity:
             raise RuntimeError(
@@ -1946,6 +1957,16 @@ def main():
     # 標準入出力をUTF-8で明示的にラップ
     sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8')
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
+
+    if '--prepare-only' in sys.argv[1:]:
+        # Provider preparation must not construct a DB worker or open the index.
+        provider = os.environ.get('SEARCH_DOCS_EMBEDDING_PROVIDER', '')
+        if provider not in EMBEDDING_PROVIDERS:
+            raise RuntimeError(f'Unknown embedding provider: {provider}')
+        preparation = SearchDocsWorker.__new__(SearchDocsWorker)
+        preparation.embedding_url = preparation._get_embedding_url()
+        EMBEDDING_PROVIDERS[provider](preparation, prepare_only=True)
+        return
 
     db_path = SearchDocsWorker._get_db_path()
     read_only = SearchDocsWorker._is_read_only()

@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   isProcessAlive: vi.fn(),
   setupLogRedirect: vi.fn(),
   releaseRegistration: vi.fn(),
+  releasePreparationRegistration: vi.fn(),
+  acquirePreparationRegistration: vi.fn(),
   strictMaintenanceLock: vi.fn(),
   diagnoseStrictConfig: vi.fn(),
   mkdir: vi.fn(),
@@ -62,10 +64,12 @@ describe('server startup cleanup', () => {
     vi.clearAllMocks();
     process.exitCode = undefined;
     storageRegistrationHeld = false;
-    mocks.dbEngineConstructor.mockReturnValue({
-      connect: mocks.dbEngineConnect,
-      disconnect: mocks.dbEngineDisconnect,
-      releaseStorageRegistration: mocks.dbEngineReleaseStorageRegistration,
+    mocks.dbEngineConstructor.mockImplementation(function () {
+      return {
+        connect: mocks.dbEngineConnect,
+        disconnect: mocks.dbEngineDisconnect,
+        releaseStorageRegistration: mocks.dbEngineReleaseStorageRegistration,
+      };
     });
     mocks.dbEngineConnect.mockImplementation(() => {
       storageRegistrationHeld = true;
@@ -82,7 +86,9 @@ describe('server startup cleanup', () => {
     embeddingServer.start.mockResolvedValue('http://localhost:24281');
     embeddingServer.stop.mockResolvedValue(undefined);
     mocks.releaseRegistration.mockResolvedValue(undefined);
-    mocks.strictMaintenanceLock.mockResolvedValue({});
+    mocks.releasePreparationRegistration.mockResolvedValue(undefined);
+    mocks.acquirePreparationRegistration.mockResolvedValue(mocks.releasePreparationRegistration);
+    mocks.strictMaintenanceLock.mockResolvedValue({ acquireSharedAfterExclusiveWait: mocks.acquirePreparationRegistration });
     mocks.diagnoseStrictConfig.mockResolvedValue(undefined);
     mocks.mkdir.mockResolvedValue(undefined);
     mocks.resolveConfig.mockResolvedValue({
@@ -119,6 +125,9 @@ describe('server startup cleanup', () => {
     await main();
 
     expect(embeddingServer.start).toHaveBeenCalledOnce();
+    expect(embeddingServer.start.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquirePreparationRegistration.mock.invocationCallOrder[0]);
+    expect(mocks.acquirePreparationRegistration.mock.invocationCallOrder[0]).toBeLessThan(mocks.mkdir.mock.invocationCallOrder[0]);
+    expect(mocks.releasePreparationRegistration).toHaveBeenCalledOnce();
     expect(embeddingServer.stop).toHaveBeenCalledOnce();
     expect(mocks.dbEngineConnect).toHaveBeenCalledOnce();
     expect(mocks.dbEngineDisconnect).toHaveBeenCalledOnce();

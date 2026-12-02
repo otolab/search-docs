@@ -101,7 +101,6 @@ export async function main(): Promise<void> {
       files: config.files,
     });
     await diagnoseStrictConfig(config, { skipDatabase: true });
-    await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
     ensureStartupNotInterrupted();
     projectRootForCleanup = projectRoot;
 
@@ -158,6 +157,13 @@ export async function main(): Promise<void> {
     });
     embeddingServer = localEmbeddingServer;
     const embeddingUrl = await localEmbeddingServer.start();
+    ensureStartupNotInterrupted();
+    // モデル準備中は storage を使わず、文書領域の作成だけ shared で保護する。
+    releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
+    ensureStartupNotInterrupted();
+    await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
+    await releaseStorageRegistration();
+    releaseStorageRegistration = null;
     ensureStartupNotInterrupted();
 
     // 1. 既存PIDファイルチェック

@@ -62,7 +62,7 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
         ...(process.env as Record<string, string>),
         EMBEDDING_URL: embeddingUrl,
         UV_NO_SYNC: '1',
-        UV_CACHE_DIR: '/tmp/search-docs-uv-cache',
+        UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? '/tmp/search-docs-uv-cache',
       },
     };
     let killedStartup: ReturnType<typeof spawn> | undefined;

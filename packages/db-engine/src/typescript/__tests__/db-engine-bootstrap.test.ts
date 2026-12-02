@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -6,7 +6,9 @@ import { DBEngine } from '../index.js';
 import { MaintenanceLock } from '../maintenance-lock.js';
 
 const roots: string[] = [];
+beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<void> }, 'prepareProvider').mockResolvedValue(); });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
@@ -18,6 +20,23 @@ type Internals = {
 const valid = { coreReady: true, requiresInitialization: false };
 
 describe('DBEngine bootstrap', () => {
+  it.each([false, true])('skipInitModel の接続と停止が失敗した場合は両方表示する (readOnly=%s)', async readOnly => {
+    const root = await mkdtemp(path.join(tmpdir(), 'db-skip-errors-'));
+    roots.push(root);
+    if (readOnly) await mkdir(path.join(root, 'index'));
+    const engine = new DBEngine({ dbPath: path.join(root, 'index'), maintenancePath: path.join(root, 'maintenance'), readOnly });
+    const internal = engine as unknown as Internals;
+    internal.connectInternal = vi.fn().mockRejectedValue(new Error('connect failed'));
+    vi.spyOn(engine, 'disconnect').mockRejectedValue(new Error('stop failed'));
+    let failure: unknown;
+    try { await engine.connect({ skipInitModel: true }); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as Error).message).toContain('connect failed');
+    expect((failure as Error).message).toContain('stop failed');
+    expect((failure as AggregateError).errors.map(String).join(' ')).toContain('connect failed');
+    expect((failure as AggregateError).errors.map(String).join(' ')).toContain('stop failed');
+  });
+
   it('新規 DB は incomplete を fsync した排他下で初期化し、検証後に通常接続へ移る', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-bootstrap-'));
     roots.push(root);
@@ -48,7 +67,7 @@ describe('DBEngine bootstrap', () => {
     await engine.connect();
     expect(calls).toEqual([
       'preflightModel', 'initModel', 'verifyInitialization',
-      'preflightModel', 'preflightModel', 'preflightModel',
+      'preflightModel',
     ]);
     await expect(new MaintenanceLock(managementPath).acquireExclusive()).rejects.toThrow(/使用中/);
     await expect(access(path.join(managementPath, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -74,6 +93,7 @@ describe('DBEngine bootstrap', () => {
     await engine.connect();
 
     expect(internal.sendRequest).not.toHaveBeenCalledWith('initModel');
+    expect(internal.sendRequest).toHaveBeenCalledTimes(1);
     await expect(readFile(path.join(indexPath, 'existing'), 'utf8')).resolves.toBe('keep');
     await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
     await engine.releaseStorageRegistration();

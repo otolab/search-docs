@@ -129,9 +129,10 @@ export async function createService(
   });
   try {
     await diagnoseStrictConfig(config, { skipDatabase: true });
+    // モデル準備待ちで shared を長時間保持しない。標準の model/runtime cache は保存先と別。
+    const embeddingUrl = await embeddingServer.start();
     releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
-    const embeddingUrl = await embeddingServer.start();
     await releaseStorageRegistration();
     releaseStorageRegistration = undefined;
 

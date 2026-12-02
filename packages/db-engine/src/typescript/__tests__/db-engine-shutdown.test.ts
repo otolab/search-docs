@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DBEngine } from '../index.js';
@@ -85,6 +85,39 @@ describe.skipIf(process.platform === 'win32')('DBEngine.disconnect', () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('診断 worker の停止が未確認なら、主登録の解放後も診断自身の登録が保守を阻止する', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'db-diagnostic-stop-'));
+    await mkdir(path.join(root, 'index'));
+    const lock = new MaintenanceLock(path.join(root, 'control'), 'same-project');
+    const mainRelease = await lock.acquireShared();
+    const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    const diagnostic = new DBEngine({ dbPath: path.join(root, 'index'), maintenanceLock: lock, readOnly: true });
+    const internal = diagnostic as unknown as { connectInternal: () => Promise<void>; worker: typeof worker; workerGroups: Set<typeof worker> };
+    vi.spyOn(internal, 'connectInternal').mockImplementation(async () => {
+      internal.worker = worker;
+      internal.workerGroups.add(worker);
+    });
+    const originalKill = process.kill.bind(process);
+    const spy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === -worker.pid!) throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+      return originalKill(pid, signal);
+    });
+    try {
+      await diagnostic.connect({ skipInitModel: true });
+      await expect(diagnostic.disconnect()).rejects.toThrow('permission denied');
+      await mainRelease();
+      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      const nextUser = await lock.acquireShared();
+      await nextUser();
+      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+    } finally {
+      spy.mockRestore();
+      try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* テスト用子プロセスのみ */ }
+      await once(worker, 'exit');
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('停止が失敗した場合、登録を解放する後続処理を実行しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-disconnect-'));

@@ -293,6 +293,8 @@ search-docs search "検索キーワード" --preview-lines 10 --include-path doc
 
 既存 index は `embedding_identity` と必須 table / schema を read-only で確認します。検査に通る cache は書き換えずに利用します。内容があるのに `embedding_identity` がない場合や、必須 table / schema を確認できない場合は状態を `UNKNOWN` として writer を起動せず、identity や table を自動補完しません。対象を確認したうえで `index recreate --confirm-isolated` による cache 再構築を検討してください。
 
+通常の DB 初期化では、DB worker の起動や bootstrap 排他の前に embedding provider の準備を確認し、変更前と shared 接続後に endpoint と DB の identity を照合します。標準配置では index は `<project>/.search-docs/index`、文書コピーはその兄弟の `documents` で、モデルや Python / uv の標準 cache・runtime とは別の領域であることを前提とします。保存先や cache を独自配置する場合も重ねないでください。別名マウントや環境変数による任意配置は自動検証しません。endpoint の準備後でも初期化中の障害では未完了マーカーが残ることがあります。
+
 ### 読み取れないテーブルの復旧
 
 通常の `maintenance repair` と MCP の `maintenance_repair` は診断に失敗すると停止します。テーブルの読み取りエラーは一時的な障害でも起きるため、通常操作ではテーブルを削除しません。診断不能な DB の強制修復は CLI でのみ行えます。

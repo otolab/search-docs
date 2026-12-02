@@ -7,7 +7,7 @@ import { createService, detectSystemState, getStateErrorMessage, stopService } f
 import type { SystemState, ServiceInstances } from '../state.js';
 import { ConfigLoader } from '@search-docs/config';
 import { MaintenanceLock, acquireStandardStorageRegistration } from '@search-docs/db-engine';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DEFAULT_CONFIG } from '@search-docs/types';
@@ -17,11 +17,35 @@ import { EmbeddingServerProcess } from '@search-docs/server';
 vi.mock('@search-docs/config');
 
 describe('stopService', () => {
-  it.skipIf(process.platform === 'win32')('起動前に共有登録を取得し、DB 利用前の起動失敗後に解放する', async () => {
+  it.skipIf(process.platform === 'win32')('遅い embedding 起動中は空 DB の bootstrap を妨げない', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'mcp-slow-embedding-'));
+    const lock = new MaintenanceLock(path.join(root, '.search-docs', '.search-docs-maintenance'));
+    const start = vi.spyOn(EmbeddingServerProcess.prototype, 'start').mockImplementation(async () => {
+      const lease = await lock.tryAcquireBootstrapExclusive();
+      expect(lease).not.toBeNull();
+      await lease!.release();
+      await expect(access(path.join(root, '.search-docs', 'documents'))).rejects.toMatchObject({ code: 'ENOENT' });
+      throw new Error('stop simulated startup');
+    });
+    const shutdown = vi.spyOn(EmbeddingServerProcess.prototype, 'shutdown').mockImplementation(() => {});
+    try {
+      await expect(createService(DEFAULT_CONFIG, root, 'test')).rejects.toThrow('stop simulated startup');
+      const lease = await lock.tryAcquireBootstrapExclusive();
+      expect(lease).not.toBeNull();
+      await lease!.release();
+    } finally {
+      start.mockRestore();
+      shutdown.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('embedding 準備失敗後に共有登録が残らない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'mcp-registration-'));
     const lock = new MaintenanceLock(path.join(root, '.search-docs', '.search-docs-maintenance'));
     const start = vi.spyOn(EmbeddingServerProcess.prototype, 'start').mockImplementation(async () => {
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      const exclusive = await lock.acquireExclusive();
+      await exclusive.release();
       throw new Error('startup failed');
     });
     const shutdown = vi.spyOn(EmbeddingServerProcess.prototype, 'shutdown').mockImplementation(() => {});

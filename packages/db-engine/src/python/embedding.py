@@ -362,7 +362,8 @@ def initialize_openai_provider(worker, prepare_only=False):
     digest = 'endpoint-sha256:' + hashlib.sha256(endpoint.encode('utf-8')).hexdigest()
     model = OpenAICompatibleEmbeddingModel(worker.embedding_url, worker.vector_dimension, model_name,
                                             options.get('apiKey') or os.environ.get('SEARCH_DOCS_EMBEDDING_API_KEY', ''))
-    model.encode('search-docs readiness probe', worker.vector_dimension)
+    if not getattr(worker, '_preflight_identity_only', False):
+        model.encode('search-docs readiness probe', worker.vector_dimension)
     worker.embedding_model = model
     worker._prepared_identity = {
         'provider': 'openai-compatible', 'model': model_name, 'digest': digest,

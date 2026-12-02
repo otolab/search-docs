@@ -192,7 +192,13 @@ export class MaintenanceLock {
   async waitForExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (await this.exists(this.exclusive)) {
-      await assertDirectory(this.exclusive, '保守 lock');
+      try {
+        await assertDirectory(this.exclusive, '保守 lock');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        // 存在確認直後に解放された場合だけ再確認する。新しい lock は待機を続ける。
+        if (!await this.exists(this.exclusive)) break;
+      }
       if (Date.now() >= deadline) {
         throw new Error('保守または初期化が完了しません。残存 lock の可能性があります');
       }
