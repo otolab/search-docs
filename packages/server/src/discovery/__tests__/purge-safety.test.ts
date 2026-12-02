@@ -36,9 +36,18 @@ describe('削除前の元文書検査', () => {
       '        db.close()',
       'asyncio.run(create_index(sys.argv[1]))',
     ].join('\n');
-    await promisify(execFile)('uv', ['run', '--project', path.resolve('../db-engine'), 'python', '-c', script, options.indexPath], {
-      env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache' },
-    });
+    try {
+      await promisify(execFile)('uv', ['run', '--project', path.resolve('../db-engine'), 'python', '-c', script, options.indexPath], {
+        env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: path.join(options.projectRoot, 'uv-cache') },
+      });
+    } catch (error) {
+      // 一時 CI 診断: 失敗を隠さず subprocess の終了原因も記録する。
+      if (process.env.ISSUE198_FIXTURE_DIAGNOSTICS === '1' && error && typeof error === 'object') {
+        const failure = error as { code?: unknown; signal?: unknown };
+        console.error(`fixture subprocess: code=${String(failure.code)} signal=${String(failure.signal)}`);
+      }
+      throw error;
+    }
     await expect(assertKnownIndexLayout(options.indexPath)).resolves.toBeUndefined();
     const { readdir } = await import('node:fs/promises');
     const versions = path.join(options.indexPath, 'sections.lance', '_versions');

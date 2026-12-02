@@ -1,0 +1,171 @@
+# Temporary Issue #198 diagnostic. Remove this workflow and fixture-only diagnostic
+# logging after recording the results; do not change the standard CI checks.
+name: Issue 198 temporary fixture diagnostic
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  UV_NO_SYNC: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  ISSUE198_FIXTURE_DIAGNOSTICS: '1'
+
+jobs:
+  fixture-isolated:
+    if: github.event.pull_request.number == 200
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Set job-specific disposable paths
+        run: |
+          {
+            echo "UV_CACHE_DIR=$RUNNER_TEMP/issue198-job-uv-cache"
+            echo "UV_PROJECT_ENVIRONMENT=$GITHUB_WORKSPACE/packages/db-engine/.venv"
+            echo "TMPDIR=$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+      - name: Install existing pinned dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          uv sync --project packages/db-engine
+      - name: Build
+        run: pnpm build
+      - name: Record checkout and environment
+        run: |
+          echo "checkout=$(git rev-parse HEAD) parents=$(git show -s --format=%P HEAD) event_sha=$GITHUB_SHA"
+          uname -a
+          echo "cpus=$(getconf _NPROCESSORS_ONLN)"
+          free -m
+          df -h "$RUNNER_TEMP"
+          ulimit -a
+          node --version
+          pnpm --version
+          uv --version
+          pnpm --filter @search-docs/server exec vitest --version
+          uv run --project packages/db-engine python -c 'import sys, lancedb, pyarrow, numpy, pandas; print(sys.version); print("lancedb", lancedb.__version__, "pyarrow", pyarrow.__version__, "numpy", numpy.__version__, "pandas", pandas.__version__)'
+      - name: Compare exact fixture command and isolated test
+        shell: bash
+        run: |
+          set +e
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const vm = require('node:vm');
+          const { spawnSync } = require('node:child_process');
+          const source = fs.readFileSync('packages/server/src/discovery/__tests__/purge-safety.test.ts', 'utf8');
+          const match = source.match(/const script = (\[[\s\S]*?\]\.join\('\\n'\));/);
+          if (!match) throw new Error('fixture Python command not found');
+          const script = vm.runInNewContext(match[1]);
+          const project = path.resolve('packages/db-engine');
+          const root = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'issue198-fixture-'));
+          let failed = false;
+          try {
+            for (let i = 1; i <= 3; i++) {
+              const index = path.join(root, `index-${i}`);
+              fs.mkdirSync(index);
+              const cache = path.join(root, `uv-cache-${i}`);
+              const result = spawnSync('uv', ['run', '--project', project, 'python', '-c', script, index], {
+                env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: cache },
+                encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+              });
+              console.log(`fixture direct ${i}: exit=${result.status} signal=${result.signal}`);
+              if (result.stdout) process.stdout.write(result.stdout);
+              if (result.stderr) process.stderr.write(result.stderr);
+              if (result.error) console.error(result.error);
+              if (result.error || result.signal || result.status !== 0) failed = true;
+            }
+          } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+          }
+          if (failed) process.exitCode = 1;
+          NODE
+          direct_status=$?
+          pnpm --filter @search-docs/server exec vitest run --config vitest.config.unit.ts src/discovery/__tests__/purge-safety.test.ts
+          test_status=$?
+          signal=none
+          if [ "$test_status" -ge 128 ]; then signal=$(kill -l "$((test_status - 128))" 2>/dev/null || echo unknown); fi
+          echo "direct comparison exit=$direct_status; test command exit=$test_status signal=$signal"
+          if [ "$direct_status" -ne 0 ] || [ "$test_status" -ne 0 ]; then exit 1; fi
+
+  server-unit:
+    if: github.event.pull_request.number == 200
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Set job-specific disposable paths
+        run: |
+          {
+            echo "UV_CACHE_DIR=$RUNNER_TEMP/issue198-job-uv-cache"
+            echo "UV_PROJECT_ENVIRONMENT=$GITHUB_WORKSPACE/packages/db-engine/.venv"
+            echo "TMPDIR=$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+      - name: Install existing pinned dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          uv sync --project packages/db-engine
+      - name: Build
+        run: pnpm build
+      - name: Lint
+        run: pnpm lint
+      - name: Match CI preceding Python tests
+        run: uv run --project packages/db-engine python -m pytest packages/db-engine/src/python/tests/test_search_dedup.py -q
+      - name: Record checkout and environment
+        run: |
+          echo "checkout=$(git rev-parse HEAD) parents=$(git show -s --format=%P HEAD) event_sha=$GITHUB_SHA"
+          uname -a
+          echo "cpus=$(getconf _NPROCESSORS_ONLN)"
+          free -m
+          df -h "$RUNNER_TEMP"
+          ulimit -a
+          node --version
+          pnpm --version
+          uv --version
+          pnpm --filter @search-docs/server exec vitest --version
+          uv run --project packages/db-engine python -c 'import sys, lancedb, pyarrow, numpy, pandas; print(sys.version); print("lancedb", lancedb.__version__, "pyarrow", pyarrow.__version__, "numpy", numpy.__version__, "pandas", pandas.__version__)'
+      - name: Server unit suite with process sampling
+        shell: bash
+        run: |
+          set +e
+          pnpm --filter @search-docs/server test:unit &
+          test_pid=$!
+          (
+            while kill -0 "$test_pid" 2>/dev/null; do
+              echo "process sample $(date -u +%FT%TZ)"
+              ps -eo pid,ppid,stat,rss,pcpu,comm | awk 'NR == 1 || $NF ~ /^(node|python|python3|uv|vitest|pnpm)$/ { print }'
+              free -m
+              sleep 3
+            done
+          ) &
+          sampler_pid=$!
+          wait "$test_pid"
+          test_status=$?
+          wait "$sampler_pid"
+          signal=none
+          if [ "$test_status" -ge 128 ]; then signal=$(kill -l "$((test_status - 128))" 2>/dev/null || echo unknown); fi
+          echo "server unit command exit=$test_status signal=$signal"
+          exit "$test_status"
