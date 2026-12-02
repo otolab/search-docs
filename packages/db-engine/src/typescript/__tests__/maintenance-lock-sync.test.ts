@@ -1,18 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-const state = vi.hoisted(() => ({ failNextSync: false, paths: [] as string[] }));
+const state = vi.hoisted(() => ({ failNextSync: false, failSyncPath: undefined as string | undefined, paths: [] as string[] }));
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, open: async (target: string, flags: string) => {
     const handle = await actual.open(target, flags);
     state.paths.push(target);
     return { sync: async () => {
-      if (state.failNextSync) {
+      if (state.failNextSync || state.failSyncPath === target) {
         state.failNextSync = false;
-        throw new Error('fsync failed');
+        state.failSyncPath = undefined;
+        throw new Error(`fsync failed: ${target}`);
       }
       await handle.sync();
     }, close: () => handle.close() };
@@ -23,16 +24,16 @@ import { DBEngine } from '../index.js';
 
 const roots: string[] = [];
 beforeEach(() => { vi.spyOn(DBEngine.prototype as unknown as { prepareProvider(): Promise<void> }, 'prepareProvider').mockResolvedValue(); });
-afterEach(async () => { vi.restoreAllMocks(); state.failNextSync = false; state.paths = []; await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
+afterEach(async () => { vi.restoreAllMocks(); state.failNextSync = false; state.failSyncPath = undefined; state.paths = []; await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 describe('未完了マーカーの同期', () => {
-  it('管理領域の親とマーカーの親を同期し、完了時もマーカーの親を同期する', async () => {
+  it('マーカー本体と親を順に同期し、完了時も親を同期する', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'maintenance-sync-'));
     roots.push(root);
     const directory = path.join(root, 'control');
     const lease = await new MaintenanceLock(directory).acquireExclusive();
     state.paths = [];
     await lease.markIncomplete();
-    expect(state.paths).toEqual([directory]);
+    expect(state.paths).toEqual([path.join(directory, 'incomplete'), directory]);
     state.paths = [];
     await lease.complete();
     expect(state.paths).toEqual([directory]);
@@ -69,20 +70,27 @@ describe('未完了マーカーの同期', () => {
     } finally { marker.mockRestore(); }
   });
 
-  it('incomplete の fsync が失敗すると worker は起動しない', async () => {
+  it.each(['marker', 'parent'] as const)('%s の fsync が失敗すると worker を起動せず未完了保護を残す', async target => {
     const root = await mkdtemp(path.join(tmpdir(), 'bootstrap-marker-fsync-'));
     roots.push(root);
-    const engine = new DBEngine({ dbPath: path.join(root, 'index'), maintenancePath: path.join(root, 'control') });
+    const directory = path.join(root, 'control');
+    const index = path.join(root, 'index');
+    const lock = new MaintenanceLock(directory);
+    const engine = new DBEngine({ dbPath: index, maintenanceLock: lock });
     const internal = engine as unknown as { connectInternal(): Promise<void> };
     internal.connectInternal = vi.fn();
     const original = ExclusiveMaintenance.prototype.markIncomplete;
     const marker = vi.spyOn(ExclusiveMaintenance.prototype, 'markIncomplete').mockImplementation(async function (this: ExclusiveMaintenance) {
-      state.failNextSync = true;
+      state.failSyncPath = target === 'marker' ? path.join(directory, 'incomplete') : directory;
       await original.call(this);
     });
     try {
       await expect(engine.connect()).rejects.toThrow('fsync failed');
       expect(internal.connectInternal).not.toHaveBeenCalled();
+      await expect(access(index)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(path.join(directory, 'incomplete'))).resolves.toBeUndefined();
+      await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+      await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
     } finally { marker.mockRestore(); }
   });
 

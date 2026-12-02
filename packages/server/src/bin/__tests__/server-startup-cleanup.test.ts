@@ -7,7 +7,12 @@ const mocks = vi.hoisted(() => ({
   dbEngineConnect: vi.fn(),
   dbEngineDisconnect: vi.fn(),
   dbEngineReleaseStorageRegistration: vi.fn(),
+  dbEngineRetainStorageRegistration: vi.fn(),
+  UnconfirmedProcessStopError: class extends Error {},
   embeddingServerConstructor: vi.fn(),
+  searchServerConstructor: vi.fn(),
+  jsonRpcConstructor: vi.fn(),
+  watcherConstructor: vi.fn(),
   readPidFile: vi.fn(),
   writePidFile: vi.fn(),
   deletePidFile: vi.fn(),
@@ -34,12 +39,12 @@ vi.mock('@search-docs/storage', () => ({
 vi.mock('@search-docs/db-engine', () => ({
   DBEngine: mocks.dbEngineConstructor,
   strictMaintenanceLock: mocks.strictMaintenanceLock,
-  UnconfirmedProcessStopError: class extends Error {},
+  UnconfirmedProcessStopError: mocks.UnconfirmedProcessStopError,
 }));
 vi.mock('../../index.js', () => ({
-  SearchDocsServer: vi.fn(),
-  JsonRpcServer: vi.fn(),
-  WatcherProcess: vi.fn(),
+  SearchDocsServer: mocks.searchServerConstructor,
+  JsonRpcServer: mocks.jsonRpcConstructor,
+  WatcherProcess: mocks.watcherConstructor,
   EmbeddingServerProcess: mocks.embeddingServerConstructor,
   diagnoseStrictConfig: mocks.diagnoseStrictConfig,
 }));
@@ -69,13 +74,14 @@ describe('server startup cleanup', () => {
         connect: mocks.dbEngineConnect,
         disconnect: mocks.dbEngineDisconnect,
         releaseStorageRegistration: mocks.dbEngineReleaseStorageRegistration,
+        retainStorageRegistrationOnDisconnect: mocks.dbEngineRetainStorageRegistration,
       };
     });
     mocks.dbEngineConnect.mockImplementation(() => {
       storageRegistrationHeld = true;
     });
     mocks.dbEngineDisconnect.mockImplementation(async () => {
-      await mocks.dbEngineReleaseStorageRegistration();
+      if (!mocks.dbEngineRetainStorageRegistration.mock.calls.length) await mocks.dbEngineReleaseStorageRegistration();
     });
     mocks.dbEngineReleaseStorageRegistration.mockImplementation(async () => {
       if (!storageRegistrationHeld) return;
@@ -137,6 +143,45 @@ describe('server startup cleanup', () => {
     expect(process.exitCode).toBe(1);
     expect(process.listenerCount('SIGINT')).toBe(beforeSigintListeners);
     expect(process.listenerCount('SIGTERM')).toBe(beforeSigtermListeners);
+  });
+
+  it.each(['stop', 'registration'] as const)('classifies diagnostic %s failure at startup', async mode => {
+    const failure = mode === 'stop' ? new mocks.UnconfirmedProcessStopError('diagnosis and stop failed') : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+    mocks.diagnoseStrictConfig.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await main();
+    expect(log).toHaveBeenCalledWith('Failed to start server:', failure);
+    expect(mocks.dbEngineRetainStorageRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 1 : 0);
+    expect(mocks.releaseRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(['stop', 'registration'] as const)('classifies diagnostic %s failure on HTTP promotion', async mode => {
+    const failure = mode === 'stop' ? new mocks.UnconfirmedProcessStopError('diagnosis and stop failed') : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+    mocks.diagnoseStrictConfig.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    let promote!: () => Promise<void>;
+    let unsafe!: (error: unknown) => void;
+    mocks.searchServerConstructor.mockImplementation(function () { return { setWatcherProcess: vi.fn() }; });
+    mocks.jsonRpcConstructor.mockImplementation(function () { return { start: vi.fn(), stop: vi.fn() }; });
+    mocks.watcherConstructor.mockImplementation(function (_config, _storage, _db, check, onUnsafe) {
+      promote = check;
+      unsafe = onUnsafe;
+      return { start: vi.fn(), stop: vi.fn() };
+    });
+    const beforeInt = process.listeners('SIGINT');
+    const beforeTerm = process.listeners('SIGTERM');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await main();
+      await expect(promote()).rejects.toBe(failure);
+      unsafe(failure);
+      await vi.waitFor(() => expect(embeddingServer.stop).toHaveBeenCalled());
+      expect(log).toHaveBeenCalledWith('安全性を確認できないためサービスを停止します:', failure);
+      expect(mocks.releaseRegistration).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    } finally {
+      for (const listener of process.listeners('SIGINT')) if (!beforeInt.includes(listener)) process.removeListener('SIGINT', listener);
+      for (const listener of process.listeners('SIGTERM')) if (!beforeTerm.includes(listener)) process.removeListener('SIGTERM', listener);
+    }
   });
 
   it('retains registration when the database worker stop is unconfirmed', async () => {

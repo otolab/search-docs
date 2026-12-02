@@ -9,10 +9,11 @@ import { stopProcessTree } from './process-tree.js';
 import { acquireStandardStorageRegistration, MaintenanceLock, StorageInUseError, type ExclusiveMaintenance } from './maintenance-lock.js';
 import { assertWriteAdmitted, deactivateUnstableOwner, isUnstableOwner, isWriteAdmissionOpen } from './write-admission.js';
 
-/** DB 子プロセスの停止を確認できず、保守の排他を維持する必要がある。 */
+/** DB 子プロセスの停止を確認できず、保護登録または保守の排他を維持する必要がある。 */
 export class UnconfirmedProcessStopError extends Error {
   constructor(cause: unknown) {
-    super('DB 子プロセスの停止を確認できません。保守ロックを保持します', { cause });
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`DB 子プロセスの停止を確認できません: ${detail}`, { cause });
     this.name = 'UnconfirmedProcessStopError';
   }
 }
@@ -1213,8 +1214,7 @@ export class DBEngine extends EventEmitter {
       for (const group of groups) {
         try { await stopProcessTree(group); }
         catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(`Python worker の停止を確認できません: ${detail}`, { cause: error });
+          throw new UnconfirmedProcessStopError(error);
         }
         this.workerGroups.delete(group);
       }

@@ -308,6 +308,8 @@ export class ExclusiveMaintenance {
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('未完了マーカーが不正です');
       this.markerCreated = true;
     }
+    // 空ディレクトリを marker とするため、本体と親の両方を同期する。
+    await syncDirectory(this.incomplete);
     await syncDirectory(this.directory);
     activateUnstableOwner(this.directory);
   }

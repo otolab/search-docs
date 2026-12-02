@@ -76,6 +76,8 @@ async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
     files: config.files,
   }));
   const diagnostic = new DBEngine({ dbPath: indexPath, readOnly: true, maintenanceLock, maintenanceLease: options.maintenanceLease });
+  let failed = false;
+  let failure: unknown;
   try {
     await diagnostic.connect({ skipInitModel: true });
     if (options.skipTable !== 'writer_heartbeat') await diagnostic.getWriterHeartbeat();
@@ -90,7 +92,20 @@ async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
       const document = await storage.get(key);
       if (document && document.path !== key) throw new Error(`文書コピーのキーが一致しません: ${key}`);
     }
-  } finally {
-    await diagnostic.disconnect().catch(error => { throw new UnconfirmedProcessStopError(error); });
+  } catch (error) {
+    failed = true;
+    failure = error;
   }
+  try {
+    await diagnostic.disconnect();
+  } catch (cleanupError) {
+    if (!failed) throw cleanupError;
+    const diagnosticMessage = failure instanceof Error ? failure.message : String(failure);
+    const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    const combined = new AggregateError([failure, cleanupError], `診断と cleanup に失敗しました: 診断: ${diagnosticMessage}。cleanup: ${cleanupMessage}`);
+    // 呼び出し元が停止未確認時の登録・排他保持を継続できるよう型を保つ。
+    if (cleanupError instanceof UnconfirmedProcessStopError) throw new UnconfirmedProcessStopError(combined);
+    throw combined;
+  }
+  if (failed) throw failure;
 }

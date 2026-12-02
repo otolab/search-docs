@@ -208,7 +208,7 @@ export async function createService(
     }
     embeddingServer.shutdown();
     if (stopped) await releaseStorageRegistration?.();
-    if (checkingSafety) throw new StrictSafetyError(`診断に失敗しました: ${String(error)}。保存先を確認し、DB を読み取れない場合は CLI の maintenance force-repair のプレビューを確認してください。`);
+    if (checkingSafety) throw new StrictSafetyError(`診断に失敗しました: ${String(error)}。保存先を確認し、DB を読み取れない場合は CLI の maintenance force-repair のプレビューを確認してください。`, { cause: error });
     throw error;
   }
 }

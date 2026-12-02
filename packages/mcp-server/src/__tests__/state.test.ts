@@ -6,17 +6,74 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createService, detectSystemState, getStateErrorMessage, stopService } from '../state.js';
 import type { SystemState, ServiceInstances } from '../state.js';
 import { ConfigLoader } from '@search-docs/config';
-import { MaintenanceLock, acquireStandardStorageRegistration } from '@search-docs/db-engine';
+import { DBEngine, MaintenanceLock, UnconfirmedProcessStopError, acquireStandardStorageRegistration } from '@search-docs/db-engine';
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DEFAULT_CONFIG } from '@search-docs/types';
-import { EmbeddingServerProcess } from '@search-docs/server';
+import * as server from '@search-docs/server';
+import { EmbeddingServerProcess, StrictSafetyError } from '@search-docs/server';
 
 // モック
 vi.mock('@search-docs/config');
 
 describe('stopService', () => {
+  it.skipIf(process.platform === 'win32').each(['stop', 'registration'] as const)('classifies diagnostic %s failure at MCP startup and preserves its cause', async mode => {
+    const root = await mkdtemp(path.join(tmpdir(), 'mcp-diagnostic-classification-'));
+    const failure = mode === 'stop' ? new UnconfirmedProcessStopError(new Error('stop failed')) : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+    const diagnose = vi.spyOn(server, 'diagnoseStrictConfig').mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const start = vi.spyOn(EmbeddingServerProcess.prototype, 'start').mockResolvedValue('http://127.0.0.1:1');
+    const shutdown = vi.spyOn(EmbeddingServerProcess.prototype, 'shutdown').mockImplementation(() => {});
+    const connect = vi.spyOn(DBEngine.prototype, 'connect').mockResolvedValue();
+    const disconnect = vi.spyOn(DBEngine.prototype, 'disconnect').mockResolvedValue();
+    const release = vi.spyOn(DBEngine.prototype, 'releaseStorageRegistration').mockResolvedValue();
+    const retain = vi.spyOn(DBEngine.prototype, 'retainStorageRegistrationOnDisconnect').mockImplementation(() => {});
+    try {
+      let error: unknown;
+      try { await createService(DEFAULT_CONFIG, root, 'test'); } catch (caught) { error = caught; }
+      expect(error).toBeInstanceOf(StrictSafetyError);
+      expect((error as Error).cause).toBe(failure);
+      expect(retain).toHaveBeenCalledTimes(mode === 'stop' ? 1 : 0);
+      expect(release).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    } finally {
+      diagnose.mockRestore(); start.mockRestore(); shutdown.mockRestore(); connect.mockRestore(); disconnect.mockRestore(); release.mockRestore(); retain.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32').each(['stop', 'registration'] as const)('classifies diagnostic %s failure on MCP promotion', async mode => {
+    const root = await mkdtemp(path.join(tmpdir(), 'mcp-diagnostic-promotion-'));
+    const failure = mode === 'stop' ? new UnconfirmedProcessStopError(new Error('stop failed')) : new AggregateError([new Error('diagnosis failed'), new Error('registration failed')], 'diagnosis and registration failed');
+    const diagnose = vi.spyOn(server, 'diagnoseStrictConfig').mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const start = vi.spyOn(EmbeddingServerProcess.prototype, 'start').mockResolvedValue('http://127.0.0.1:1');
+    const shutdown = vi.spyOn(EmbeddingServerProcess.prototype, 'shutdown').mockImplementation(() => {});
+    const connect = vi.spyOn(DBEngine.prototype, 'connect').mockResolvedValue();
+    const disconnect = vi.spyOn(DBEngine.prototype, 'disconnect').mockResolvedValue();
+    const release = vi.spyOn(DBEngine.prototype, 'releaseStorageRegistration').mockResolvedValue();
+    let promote!: () => Promise<void>;
+    let unsafe!: (error: unknown) => void;
+    const watcher = vi.spyOn(server, 'WatcherProcess').mockImplementation(function (_config, _storage, _db, check, onUnsafe) {
+      promote = check!;
+      unsafe = onUnsafe!;
+      return { start: vi.fn(), stop: vi.fn().mockResolvedValue(undefined) } as unknown as server.WatcherProcess;
+    });
+    const service = vi.spyOn(server, 'SearchDocsServer').mockImplementation(function () {
+      return { setWatcherProcess: vi.fn(), start: vi.fn(), stop: vi.fn().mockResolvedValue(undefined) } as unknown as server.SearchDocsServer;
+    });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await createService(DEFAULT_CONFIG, root, 'test');
+      await expect(promote()).rejects.toBe(failure);
+      unsafe(failure);
+      await vi.waitFor(() => expect(shutdown).toHaveBeenCalled());
+      expect(log).toHaveBeenCalledWith('安全性を確認できないためサービスを停止します:', failure);
+      expect(release).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    } finally {
+      diagnose.mockRestore(); start.mockRestore(); shutdown.mockRestore(); connect.mockRestore(); disconnect.mockRestore(); release.mockRestore(); watcher.mockRestore(); service.mockRestore(); log.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('遅い embedding 起動中は空 DB の bootstrap を妨げない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'mcp-slow-embedding-'));
     const lock = new MaintenanceLock(path.join(root, '.search-docs', '.search-docs-maintenance'));
