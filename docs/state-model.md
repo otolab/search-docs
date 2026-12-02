@@ -45,6 +45,8 @@ MCPサーバは**SearchDocsServerをin-processで直接保持**します。HTTP�
 
 ## 保存先の協調ロック
 
+複数起動の考え方、`UNSTABLE` 状態、機能ごとの扱いの全体像は [multi-server-coordination.md](./multi-server-coordination.md) を参照する。この節は lock と marker の詳細を扱う。
+
 複数の search-docs サーバは疎結合で、それぞれ自身の整合性と失敗からの復帰を管理する。他サーバを kill / fence したり、その後始末を引き受けたりしない。通常の write / index は heartbeat で選ばれた singleton writer が行い、例外的保守・構造変更は独立した保守 lock と `UNSTABLE` で制御する。
 
 **readOnly:** 検索や診断の readOnly 利用に保守 lock・shared 登録は不要であり、外部保守を排除することも前提としない。並行変更中に読み取りが失敗することは許容し、DB の安全性は LanceDB の性質を信頼する。readOnly worker は DB を作成・修復せず、未存在・通常ディレクトリでない index は開かない。停止や cleanup の失敗は報告するが、readOnly child の停止未確認を理由に writer と同じ保護を維持したり、maintenance を阻止したりしない。停止未確認から子の生存を推測せず、自動 SIGKILL しない。
