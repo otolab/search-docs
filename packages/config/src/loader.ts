@@ -52,6 +52,8 @@ export interface ResolveConfigOptions {
   cwd?: string;
   /** 設定ファイルが必須かどうか（デフォルト: false）。trueの場合、見つからなければエラー */
   requireConfig?: boolean;
+  /** 設定探索の起点が決まった時点で通知する（設定の変更には使わない） */
+  onSearchStartResolved?: (searchStart: string) => void;
 }
 
 /**
@@ -110,6 +112,7 @@ export class ConfigLoader {
     const searchStart = explicitPath || process.env.SEARCH_DOCS_CONFIG
       ? cwd
       : await resolveWorktreeStart(cwd);
+    options.onSearchStartResolved?.(searchStart);
 
     // 1. 設定ファイルパスを解決
     const configPath = await this.resolveConfigPath(explicitPath, searchStart, traverseUp);

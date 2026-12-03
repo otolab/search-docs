@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigLoader } from '@search-docs/config';
 import { initConfig } from '@search-docs/cli/commands/config/init';
 import { detectSystemState } from '../state.js';
+import { refreshServiceState } from '../refresh-service-state.js';
+import { registerInitTool } from '../tools/init.js';
+import type { ToolRegistrationContext } from '../tools/types.js';
 
 let temp: string;
 let main: string;
@@ -138,6 +141,109 @@ describe('worktree configuration', () => {
     expect(refreshed.state).toBe('RUNNING');
     expect(refreshed.projectRoot).toBe(main);
     expect(refreshed.configPath).toBe(path.join(main, '.search-docs/config.json'));
+  });
+
+  it.each([
+    ['不正 JSON', '{'],
+    ['検証エラー', JSON.stringify({ project: { root: '/outside' }, indexing: { vectorDimension: 0 } })],
+  ])('%s でも main・linked・外部 symlink で同じ探索起点を維持する', async (_label, content) => {
+    await writeFile(path.join(main, '.search-docs.json'), content);
+    await mkdir(path.join(linked, 'docs'));
+    await mkdir(path.join(temp, 'alias'));
+    const alias = path.join(temp, 'alias', 'sub');
+    await symlink(path.join(linked, 'docs'), alias, 'dir');
+    for (const cwd of [main, linked, alias]) {
+      const notify = vi.fn();
+      await expect(ConfigLoader.resolve({ cwd, traverseUp: false, onSearchStartResolved: notify })).rejects.toThrow();
+      expect(notify).toHaveBeenCalledExactlyOnceWith(main);
+      const result = await detectSystemState(cwd);
+      expect(result).toMatchObject({ state: 'NOT_CONFIGURED', projectRoot: main });
+    }
+  });
+
+  it('設定読込み成功時は通知された起点ではなく設定の project.root を使う', async () => {
+    const outside = path.join(temp, 'outside');
+    await mkdir(outside);
+    await writeFile(path.join(main, '.search-docs.json'), JSON.stringify({ project: { root: outside } }));
+    const notify = vi.fn();
+    const result = await ConfigLoader.resolve({ cwd: linked, traverseUp: false, onSearchStartResolved: notify });
+    expect(notify).toHaveBeenCalledExactlyOnceWith(main);
+    expect(result.projectRoot).toBe(outside);
+    expect((await detectSystemState(linked)).projectRoot).toBe(outside);
+  });
+
+  it('不正な明示設定と環境変数は元の symlink 起点を通知し保持する', async () => {
+    await mkdir(path.join(linked, 'docs'));
+    await mkdir(path.join(temp, 'alias'));
+    const alias = path.join(temp, 'alias', 'sub');
+    await symlink(path.join(linked, 'docs'), alias, 'dir');
+    await writeFile(path.join(temp, 'alias', 'bad.json'), '{');
+    const explicitNotify = vi.fn();
+    await expect(ConfigLoader.resolve({ cwd: alias, configPath: '../bad.json', onSearchStartResolved: explicitNotify })).rejects.toThrow();
+    expect(explicitNotify).toHaveBeenCalledExactlyOnceWith(alias);
+    vi.stubEnv('SEARCH_DOCS_CONFIG', '../bad.json');
+    const envNotify = vi.fn();
+    await expect(ConfigLoader.resolve({ cwd: alias, onSearchStartResolved: envNotify })).rejects.toThrow();
+    expect(envNotify).toHaveBeenCalledExactlyOnceWith(alias);
+    expect(await detectSystemState(alias)).toMatchObject({ state: 'NOT_CONFIGURED', projectRoot: alias });
+  });
+
+  it('設定がない場合も必須エラーの場合も探索起点を一度通知する', async () => {
+    const ordinary = path.join(temp, 'empty');
+    await mkdir(ordinary);
+    const notify = vi.fn();
+    const result = await ConfigLoader.resolve({ cwd: ordinary, traverseUp: false, onSearchStartResolved: notify });
+    expect(result.configPath).toBeNull();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(ordinary);
+    notify.mockClear();
+    await expect(ConfigLoader.resolve({ cwd: ordinary, traverseUp: false, requireConfig: true, onSearchStartResolved: notify })).rejects.toThrow('Configuration file not found');
+    expect(notify).toHaveBeenCalledExactlyOnceWith(ordinary);
+  });
+
+  it('通常プロジェクトと判定不能時の不正設定は元の起点を保持する', async () => {
+    const ordinary = path.join(temp, 'ordinary');
+    await mkdir(ordinary);
+    await writeFile(path.join(ordinary, '.search-docs.json'), '{');
+    expect(await detectSystemState(ordinary)).toMatchObject({ state: 'NOT_CONFIGURED', projectRoot: ordinary });
+    await mkdir(path.join(linked, 'docs'));
+    await mkdir(path.join(temp, 'alias'));
+    const alias = path.join(temp, 'alias', 'sub');
+    await symlink(path.join(linked, 'docs'), alias, 'dir');
+    await writeFile(path.join(linked, 'docs', '.search-docs.json'), '{');
+    await writeFile(path.join(linked, '.git'), 'gitdir: /unavailable/search-docs-gitdir\n');
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const notify = vi.fn();
+    await expect(ConfigLoader.resolve({ cwd: alias, traverseUp: false, onSearchStartResolved: notify })).rejects.toThrow();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(alias);
+    expect(await detectSystemState(alias)).toMatchObject({ state: 'NOT_CONFIGURED', projectRoot: alias });
+    expect(warning).toHaveBeenCalledTimes(2);
+  });
+
+  it('main の不正設定時に init と refresh が linked 側を変更しない', async () => {
+    const broken = '{';
+    const mainConfig = path.join(main, '.search-docs.json');
+    const linkedConfig = path.join(linked, '.search-docs.json');
+    const linkedOriginal = await readFile(linkedConfig, 'utf8');
+    await writeFile(mainConfig, broken);
+    const systemState = await detectSystemState(linked);
+    const onRefreshed = vi.fn();
+    const refresh = () => refreshServiceState({
+      cwd: linked, version: 'test', systemState,
+      getInstances: () => null, setInstances: () => {}, onRefreshed, debugLog: () => {},
+    });
+    const registerTool = vi.fn((_name: string, _schema: unknown, _handler: (args: { force?: boolean }) => Promise<unknown>) => ({ enable() {}, disable() {} }));
+    registerInitTool({ server: { registerTool }, systemState, refreshSystemState: refresh } as unknown as ToolRegistrationContext);
+    const handler = registerTool.mock.calls[0][2];
+    await handler({ force: false });
+    expect(onRefreshed).not.toHaveBeenCalled();
+    expect(await readFile(mainConfig, 'utf8')).toBe(broken);
+    await handler({ force: true });
+    expect(onRefreshed).toHaveBeenCalledOnce();
+    expect(systemState).toMatchObject({ state: 'NOT_CONFIGURED', projectRoot: main });
+    expect(await readFile(mainConfig, 'utf8')).toBe(broken);
+    expect(await readFile(linkedConfig, 'utf8')).toBe(linkedOriginal);
+    await expect(readFile(path.join(main, '.search-docs/config.json'), 'utf8')).resolves.toContain('"version"');
+    await expect(readFile(path.join(linked, '.search-docs/config.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('gitdir を読めない場合は警告して linked の従来動作に戻る', async () => {
