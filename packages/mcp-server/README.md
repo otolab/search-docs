@@ -238,6 +238,8 @@ MCP Serverはプロジェクトディレクトリ内の次の設定ファイル�
 
 いずれも存在しない場合は未設定状態になります。`init` ツールで作成される設定ファイルは `.search-docs/config.json` です。
 
+Git linked worktree では、main を判定できれば main 側を設定探索の起点とします。検索対象は main の checkout 内容で、文書パスも main からの相対パスです。起動元 worktree の編集は反映されません。判定できなければ stderr に警告して従来の起点に戻るため、独立した index が作られる場合があります。linked 側を独立して使うには `SEARCH_DOCS_CONFIG` で linked 側の設定ファイルを明示してください。Docker のマウント条件は [Docker構成ガイド](../../docs/docker-deployment.md#git-linked-worktree-からの利用) を参照してください。
+
 ## 関連パッケージ
 
 - `@search-docs/client`: JSON-RPCクライアント

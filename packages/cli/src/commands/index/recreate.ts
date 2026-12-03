@@ -12,6 +12,7 @@ export async function executeIndexRecreate(options: { config?: string; confirmIs
   try {
     const { config, projectRoot } = await ConfigLoader.resolve({ cwd: process.cwd(), configPath: options.config, requireConfig: true });
     if (!config) throw new Error('設定ファイルが見つかりません');
+    console.log(`プロジェクトルート: ${projectRoot}\n対象インデックス: ${path.resolve(projectRoot, config.storage.indexPath)}`);
     await runRebuildTransaction({
       projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath,
       confirmed: options.confirmIsolated === true,

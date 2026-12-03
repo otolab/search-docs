@@ -36,6 +36,31 @@ docker run --name search-docs-mcp -i \
 
 → Embeddingサーバなし → ローカルモデルロード → 全部入りで動作
 
+### Git linked worktree からの利用
+
+自動判定できる場合、検索・監視するのは main worktree の checkout 内容です。起動元の linked worktree の編集は反映されず、文書パスは main のプロジェクトルートからの相対パスになります。
+
+上記の標準マウントを linked 側から実行すると、通常 `.git` に書かれたホストの gitdir がコンテナから見えません。その場合は stderr に警告し、従来どおり linked 側を起点にするため、独立した index が作られることがあります。
+
+標準的な `.git` 配置で main と共有するには、main・linked と Git 管理領域が `.git` と逆参照に記録されたパスでコンテナから見える必要があります。main の `.search-docs` は読み書き可能にします。例えば `MAIN` と `LINKED` にシンボリックリンク解決済みのホスト絶対パスを設定したうえで:
+
+```bash
+mkdir -p "$MAIN/.search-docs"
+docker run --rm -i \
+  -v "$MAIN:$MAIN:ro" \
+  -v "$MAIN/.search-docs:$MAIN/.search-docs" \
+  -v "$LINKED:$LINKED:ro" \
+  otolab/search-docs-mcp:latest --project-dir "$LINKED"
+```
+
+既存の保存先共有登録は、同じ index だけでなく、正規化された root・保存先パスとファイル設定も照合します。ホストとコンテナで異なるパスにマウントした場合は、同じ実体でも共有登録が拒否されることがあります。main の設定に別の保存先が指定されている場合は、その実際のパスと権限も揃えてください。Docker Desktop ではホストの実パスがコンテナからマウント可能であることも必要です。
+
+一時 fixture で、標準マウント時の警告・fallback と、同じ絶対パスでマウントした場合のホスト／コンテナ間の共有登録を確認しています。ホストと Docker MCP の同時検索・Watcher の failover はこの検証には含まれていません。
+
+独立して使いたい場合は、`SEARCH_DOCS_CONFIG` に linked 側の設定パスを指定してください。MCP のコンテナ内で読めるパスを指定する必要があります。
+
+### ログ
+
 MCP のアプリログはコンテナの stderr に出力され、Docker logging driver が収集します。上記の `.search-docs` volume は索引などのプロジェクトデータ用で、ログ保存には使いません。起動メタデータ（role・PID・起動時刻・バージョン・projectRoot）も `docker logs` で確認できます。
 
 この例は Docker Engine の `json-file` driver に、1ファイル 10 MiB・最大3ファイルのローテーションを指定しています。標準の `json-file` driver は、Docker daemon 側で別途設定されていない限りサイズ上限がありません。`--log-opt` を省くと有限保持は保証されません。

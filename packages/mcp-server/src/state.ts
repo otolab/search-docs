@@ -51,6 +51,7 @@ export interface ServiceInstances {
  * @returns システム状態情報
  */
 export async function detectSystemState(cwd: string): Promise<SystemStateInfo> {
+  let searchStart = cwd;
   // 設定ファイルの存在確認のみ行う
   // サービスの作成は createService() で行う
   try {
@@ -58,6 +59,7 @@ export async function detectSystemState(cwd: string): Promise<SystemStateInfo> {
       cwd,
       requireConfig: false, // エラーで終了しない
       traverseUp: false, // 上位ディレクトリを遡らない（テスト時の意図しない設定読み込みを防ぐ）
+      onSearchStartResolved: (resolved) => { searchStart = resolved; },
     });
 
     // 設定ファイルが見つからない場合（configPath === null）は未設定状態
@@ -67,7 +69,7 @@ export async function detectSystemState(cwd: string): Promise<SystemStateInfo> {
       // 設定ファイルなし
       return {
         state: 'NOT_CONFIGURED',
-        projectRoot: cwd,
+        projectRoot: result.projectRoot,
       };
     }
 
@@ -80,10 +82,10 @@ export async function detectSystemState(cwd: string): Promise<SystemStateInfo> {
       deprecations: result.deprecations.length > 0 ? result.deprecations : undefined,
     };
   } catch (_error) {
-    // 設定ファイル読み込みエラー
+    // 設定の読み込みに失敗しても、解決済みの探索起点を維持する。
     return {
       state: 'NOT_CONFIGURED',
-      projectRoot: cwd,
+      projectRoot: searchStart,
     };
   }
 }
