@@ -67,7 +67,7 @@ export async function detectSystemState(cwd: string): Promise<SystemStateInfo> {
       // 設定ファイルなし
       return {
         state: 'NOT_CONFIGURED',
-        projectRoot: cwd,
+        projectRoot: result.projectRoot,
       };
     }
 

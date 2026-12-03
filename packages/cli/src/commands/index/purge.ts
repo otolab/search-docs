@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import { ConfigLoader } from '@search-docs/config';
 import { DBEngine, UnconfirmedProcessStopError } from '@search-docs/db-engine';
 import { assertPurgeSourcesOutsideIndex, clearIndexContents, EmbeddingServerProcess, prepareEmbeddingOptions } from '@search-docs/server';
@@ -12,6 +13,7 @@ export async function executeIndexPurge(options: IndexPurgeOptions): Promise<voi
   try {
     const { config, projectRoot } = await ConfigLoader.resolve({ cwd: process.cwd(), configPath: options.config, requireConfig: true });
     if (!config) throw new Error('設定ファイルが見つかりません');
+    console.log(`プロジェクトルート: ${projectRoot}\n対象インデックス: ${path.resolve(projectRoot, config.storage.indexPath)}`);
     await runPurgeTransaction({
       projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath,
       confirmed: options.confirmIsolated === true,

@@ -67,6 +67,8 @@ AIエージェント / CLI / API
 - `.:/workspace:ro` — プロジェクトのドキュメントを読み取り専用でマウント
 - `./.search-docs:/workspace/.search-docs` — インデックスデータの永続化（読み書き）
 
+Git linked worktree から起動すると、判定できる場合は main worktree の checkout 内容を検索します。起動元の編集は反映されず、パスも main からの相対パスです。Docker の標準マウントでは main に到達できず、警告のうえ linked 側の独立 index を使う場合があります。マウント方法と独立利用の指定は [Docker構成ガイド](docs/docker-deployment.md#git-linked-worktree-からの利用) を参照してください。
+
 Docker MCPのアプリログはstderrから `json-file` logging driverへ送られます。上記の設定は保持量を制限しますが、`--rm` のためコンテナ終了後はローカルログも削除されます。終了後に `docker logs` で確認する場合は、[Docker構成ガイド](docs/docker-deployment.md)の名前付きコンテナ例を使ってください。
 
 その後、Claude Codeで：

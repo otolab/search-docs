@@ -4,6 +4,7 @@ import * as path from 'path';
 import type { SearchDocsConfig, FilesConfig } from '@search-docs/types';
 import { DEFAULT_CONFIG } from '@search-docs/types';
 import { validateConfig } from './validator.js';
+import { resolveWorktreeStart } from './git-worktree.js';
 
 export interface ConfigDeprecation {
   field: string;
@@ -105,8 +106,13 @@ export class ConfigLoader {
   }> {
     const { configPath: explicitPath, traverseUp = true, cwd = process.cwd(), requireConfig = false } = options;
 
+    // 明示設定の相対パスは元の cwd を基準にする。自動探索のみ main に切り替える。
+    const searchStart = explicitPath || process.env.SEARCH_DOCS_CONFIG
+      ? cwd
+      : await resolveWorktreeStart(cwd);
+
     // 1. 設定ファイルパスを解決
-    const configPath = await this.resolveConfigPath(explicitPath, cwd, traverseUp);
+    const configPath = await this.resolveConfigPath(explicitPath, searchStart, traverseUp);
 
     // 設定ファイルが必須なのに見つからない場合はエラー
     if (!configPath && requireConfig) {
@@ -144,7 +150,7 @@ export class ConfigLoader {
       }
     } else {
       // 設定ファイルが見つからない場合はカレントディレクトリを使用
-      projectRoot = await this.normalizeProjectRoot(cwd);
+      projectRoot = await this.normalizeProjectRoot(searchStart);
     }
 
     // 3. ConfigLoaderで読み込み + 非推奨チェック
