@@ -7,7 +7,13 @@ import * as path from 'node:path';
  */
 export async function resolveWorktreeStart(start: string): Promise<string> {
   const original = path.resolve(start);
-  let directory = original;
+  // 探索だけ実パスで行い、非 worktree や判定不能時は元の起点を維持する。
+  let directory: string;
+  try {
+    directory = await realpath(original);
+  } catch {
+    directory = original;
+  }
   while (true) {
     const marker = path.join(directory, '.git');
     let entry;

@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { access, mkdtemp, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -53,13 +53,17 @@ it('linked MCP は main の既存 index を検索し linked に index を作ら�
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'initial');
     git('worktree', 'add', '-b', 'linked', linked);
     await writeFile(path.join(linked, 'document.md'), '# Linked document\n\nLINKED_ONLY_CONTENT\n');
+    await mkdir(path.join(linked, 'docs'));
+    await mkdir(path.join(temp, 'alias'));
+    const linkedAlias = path.join(temp, 'alias', 'sub');
+    await symlink(path.join(linked, 'docs'), linkedAlias, 'dir');
 
     await mkdir(path.join(main, '.search-docs', 'index'), { recursive: true });
     const cli = path.resolve('packages/cli/dist/index.js');
     const recreated = await promisify(execFile)(process.execPath, [cli, 'index', 'recreate', '--confirm-isolated'], { cwd: linked, env, timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
     expect(recreated.stdout).toContain(`対象インデックス: ${path.join(main, '.search-docs/index')}`);
     const mcp = path.resolve('packages/mcp-server/dist/server.js');
-    for (const project of [main, linked]) {
+    for (const project of [main, linked, linkedAlias]) {
       const client = new Client({ name: 'worktree-e2e', version: '1' });
       clients.push(client);
       await client.connect(new StdioClientTransport({ command: process.execPath, args: [mcp, '--project-dir', project], cwd: project, env, stderr: 'pipe' }));
@@ -71,6 +75,7 @@ it('linked MCP は main の既存 index を検索し linked に index を作ら�
     }
     await expect(access(path.join(main, '.search-docs/index'))).resolves.toBeUndefined();
     await expect(access(path.join(linked, '.search-docs/index'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(path.join(linkedAlias, '.search-docs/index'))).rejects.toMatchObject({ code: 'ENOENT' });
     // SDK の close() は SIGTERM を送るが、サーバの停止完了は待たない。
     await vi.waitFor(async () => {
       expect(await readdir(path.join(main, '.search-docs/.search-docs-maintenance/users'))).toEqual([]);

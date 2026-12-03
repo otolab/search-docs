@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -45,6 +45,65 @@ describe('worktree configuration', () => {
     const nested = path.join(linked, 'nested');
     await mkdir(nested);
     expect((await ConfigLoader.resolve({ cwd: nested, traverseUp: false })).projectRoot).toBe(main);
+  });
+
+  it('linked 内サブディレクトリへの外部 symlink を探索起点にしても main を使う', async () => {
+    const docs = path.join(linked, 'docs');
+    const alias = path.join(temp, 'alias');
+    await mkdir(docs);
+    await mkdir(alias);
+    await symlink(docs, path.join(alias, 'sub'), 'dir');
+    const result = await ConfigLoader.resolve({ cwd: path.join(alias, 'sub'), traverseUp: false });
+    expect(result.projectRoot).toBe(main);
+    expect(result.configPath).toBe(path.join(main, '.search-docs.json'));
+    expect((await detectSystemState(path.join(alias, 'sub'))).projectRoot).toBe(main);
+  });
+
+  it('symlink 起点でも明示設定と環境変数の相対基準は元のパスを使う', async () => {
+    const docs = path.join(linked, 'docs');
+    const alias = path.join(temp, 'alias');
+    await mkdir(docs);
+    await mkdir(alias);
+    await symlink(docs, path.join(alias, 'sub'), 'dir');
+    await writeFile(path.join(alias, 'explicit.json'), JSON.stringify({ project: { name: 'explicit' } }));
+    await writeFile(path.join(alias, 'env.json'), JSON.stringify({ project: { name: 'env' } }));
+    vi.stubEnv('SEARCH_DOCS_CONFIG', '../env.json');
+    const explicit = await ConfigLoader.resolve({ cwd: path.join(alias, 'sub'), configPath: '../explicit.json' });
+    expect(explicit.configPath).toBe(path.join(alias, 'explicit.json'));
+    expect(explicit.config.project.name).toBe('explicit');
+    const env = await ConfigLoader.resolve({ cwd: path.join(alias, 'sub') });
+    expect(env.configPath).toBe(path.join(alias, 'env.json'));
+    expect(env.config.project.name).toBe('env');
+  });
+
+  it('symlink 起点で判定不能なら警告し元の起点で設定探索する', async () => {
+    const docs = path.join(linked, 'docs');
+    const alias = path.join(temp, 'alias');
+    await mkdir(docs);
+    await mkdir(alias);
+    await symlink(docs, path.join(alias, 'sub'), 'dir');
+    await writeFile(path.join(docs, '.search-docs.json'), JSON.stringify({ project: { name: 'fallback' } }));
+    await writeFile(path.join(linked, '.git'), 'gitdir: /unavailable/search-docs-gitdir\n');
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const result = await ConfigLoader.resolve({ cwd: path.join(alias, 'sub'), traverseUp: false });
+    expect(result.configPath).toBe(path.join(alias, 'sub', '.search-docs.json'));
+    expect(result.projectRoot).toBe(docs);
+    expect(result.config.project.name).toBe('fallback');
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('separate index'));
+  });
+
+  it('通常プロジェクトへの symlink では元の起点で設定探索する', async () => {
+    const project = path.join(temp, 'ordinary');
+    const alias = path.join(temp, 'alias');
+    await mkdir(project);
+    git(project, 'init');
+    await mkdir(path.join(project, 'docs'));
+    await writeFile(path.join(project, 'docs', '.search-docs.json'), '{}');
+    await mkdir(alias);
+    await symlink(path.join(project, 'docs'), path.join(alias, 'sub'), 'dir');
+    const result = await ConfigLoader.resolve({ cwd: path.join(alias, 'sub'), traverseUp: false });
+    expect(result.configPath).toBe(path.join(alias, 'sub', '.search-docs.json'));
+    expect(result.projectRoot).toBe(path.join(project, 'docs'));
   });
 
   it('.git の相対 gitdir も linked 側を基準に解決する', async () => {
