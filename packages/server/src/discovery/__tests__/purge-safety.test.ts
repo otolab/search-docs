@@ -37,7 +37,7 @@ describe('削除前の元文書検査', () => {
       'asyncio.run(create_index(sys.argv[1]))',
     ].join('\n');
     await promisify(execFile)('uv', ['run', '--project', path.resolve('../db-engine'), 'python', '-c', script, options.indexPath], {
-      env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache' },
+      env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: path.join(options.projectRoot, 'uv-cache') },
     });
     await expect(assertKnownIndexLayout(options.indexPath)).resolves.toBeUndefined();
     const { readdir } = await import('node:fs/promises');

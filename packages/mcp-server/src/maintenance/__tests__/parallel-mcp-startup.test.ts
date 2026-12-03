@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -62,17 +62,29 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
         ...(process.env as Record<string, string>),
         EMBEDDING_URL: embeddingUrl,
         UV_NO_SYNC: '1',
-        UV_CACHE_DIR: '/tmp/search-docs-uv-cache',
+        UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? '/tmp/search-docs-uv-cache',
       },
     };
     let killedStartup: ReturnType<typeof spawn> | undefined;
+    const connectClient = async (client: Client, label: string): Promise<void> => {
+      const transport = new StdioClientTransport(transportOptions);
+      let stderr = '';
+      transport.stderr?.on('data', (chunk: unknown) => {
+        stderr = (stderr + String(chunk)).slice(-20_000);
+      });
+      try {
+        await client.connect(transport);
+      } catch (error) {
+        throw new Error(`${label} MCP process failed to connect: ${String(error)}\n${stderr}`, { cause: error });
+      }
+    };
     try {
       const startedAt = Date.now();
       await Promise.race([
-        Promise.all(Array.from({ length: 5 }, async () => {
+        Promise.all(Array.from({ length: 5 }, async (_, index) => {
           const client = new Client({ name: 'parallel-startup-test', version: '1' });
           clients.push(client);
-          await client.connect(new StdioClientTransport(transportOptions));
+          await connectClient(client, `parallel-${index + 1}`);
         })),
         new Promise<never>((_resolve, reject) => {
           setTimeout(() => reject(new Error('5 MCP processes did not connect within 30 seconds')), 30000).unref();
@@ -107,7 +119,7 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
 
       const restarted = new Client({ name: 'after-sigkill', version: '1' });
       clients.push(restarted);
-      await restarted.connect(new StdioClientTransport(transportOptions));
+      await connectClient(restarted, 'after-SIGKILL restart');
     } finally {
       if (killedStartup && killedStartup.exitCode === null && killedStartup.signalCode === null) {
         const startupExit = once(killedStartup, 'exit');

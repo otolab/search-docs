@@ -63,6 +63,13 @@
 #### [client-server-architecture.md](./client-server-architecture.md)
 クライアント・サーバーアーキテクチャ
 
+#### [multi-server-coordination.md](./multi-server-coordination.md)
+複数サーバの協調と保守の状態
+
+- 複数起動の考え方（疎結合、singleton writer への昇格）
+- `UNSTABLE` 状態と例外の処理の手順
+- 機能ごとの保守ロックと書き込みの扱い
+
 #### [client-library.md](./client-library.md)
 クライアントライブラリ仕様
 

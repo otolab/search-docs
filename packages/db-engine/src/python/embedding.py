@@ -339,7 +339,7 @@ def create_embedding_model(embedding_url: str, vector_dimension: int, model: str
     return RemoteEmbeddingModel(url=embedding_url, vector_dimension=vector_dimension, model=model)
 
 
-def initialize_openai_provider(worker):
+def initialize_openai_provider(worker, prepare_only=False):
     import os
     worker.embedding_model = None
     worker.vector_dimension = next(
@@ -362,17 +362,24 @@ def initialize_openai_provider(worker):
     digest = 'endpoint-sha256:' + hashlib.sha256(endpoint.encode('utf-8')).hexdigest()
     model = OpenAICompatibleEmbeddingModel(worker.embedding_url, worker.vector_dimension, model_name,
                                             options.get('apiKey') or os.environ.get('SEARCH_DOCS_EMBEDDING_API_KEY', ''))
-    model.encode('search-docs readiness probe', worker.vector_dimension)
-    worker._check_embedding_identity('openai-compatible', model_name, digest)
-    if not worker.read_only:
-        worker.init_tables()
+    if not getattr(worker, '_preflight_identity_only', False):
+        model.encode('search-docs readiness probe', worker.vector_dimension)
     worker.embedding_model = model
-    return {"success": True, "model_name": model_name, "dimension": worker.vector_dimension}
+    worker._prepared_identity = {
+        'provider': 'openai-compatible', 'model': model_name, 'digest': digest,
+        'dimension': worker.vector_dimension,
+    }
+    worker._prepared_model_result = {"success": True, "model_name": model_name, "dimension": worker.vector_dimension}
+    if not prepare_only:
+        worker._check_embedding_identity('openai-compatible', model_name, digest)
+        if not worker.read_only:
+            worker.init_tables()
+    return worker._prepared_model_result
 
 
 EMBEDDING_PROVIDERS = {
-    '': lambda worker: worker._init_legacy_model(),
-    'builtin': lambda worker: worker._init_legacy_model(),
-    'ollama-compat': lambda worker: worker._init_legacy_model(),
+    '': lambda worker, prepare_only=False: worker._init_legacy_model(prepare_only=prepare_only),
+    'builtin': lambda worker, prepare_only=False: worker._init_legacy_model(prepare_only=prepare_only),
+    'ollama-compat': lambda worker, prepare_only=False: worker._init_legacy_model(prepare_only=prepare_only),
     'openai-compatible': initialize_openai_provider,
 }

@@ -249,6 +249,25 @@ Content of section 2.
       expect(sections.length).toBeGreaterThan(0);
     });
 
+    it('UNSTABLE で拒否された書き込みを failed にせず pending に戻せる', async () => {
+      const request = await dbEngine.createIndexRequest({
+        documentPath: testPath,
+        documentHash: testHash,
+      });
+      const unstable = Object.assign(new Error('DB が不安定状態のため書き込みを拒否しました'), {
+        name: 'WriteAdmissionClosedError',
+      });
+      vi.spyOn(dbEngine, 'addSections').mockRejectedValueOnce(unstable);
+
+      await expect(worker.processNextRequests()).rejects.toMatchObject({
+        name: 'WriteAdmissionClosedError',
+      });
+      expect((await dbEngine.findIndexRequests({ documentPath: testPath }))[0].status).toBe('processing');
+
+      await dbEngine.updateManyIndexRequests({ status: 'processing' }, { status: 'pending' });
+      expect((await dbEngine.findIndexRequests({ documentPath: testPath }))[0].status).toBe('pending');
+    });
+
     it('同一パス・ハッシュの後続リクエストでセクションを重複作成しない', async () => {
       await dbEngine.createIndexRequest({ documentPath: testPath, documentHash: testHash });
       await worker.processNextRequests();

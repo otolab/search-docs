@@ -2,10 +2,33 @@
 import lancedb
 import pyarrow as pa
 import sys
+import subprocess
 from pathlib import Path
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from duplicate_diagnostics import diagnose
+
+
+@pytest.mark.parametrize('kind', ['missing', 'file', 'symlink'])
+def test_script_rejects_non_directory_without_creating_or_repairing(tmp_path, kind):
+    index = tmp_path / 'index'
+    if kind == 'file':
+        index.write_text('original')
+    elif kind == 'symlink':
+        target = tmp_path / 'target'
+        target.mkdir()
+        index.symlink_to(target, target_is_directory=True)
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve().parent.parent / 'duplicate_diagnostics.py'), str(index)], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert 'not a regular directory' in result.stderr
+    if kind == 'missing':
+        assert not index.exists()
+    elif kind == 'file':
+        assert index.read_text() == 'original'
+    else:
+        assert index.is_symlink()
+        assert list(target.iterdir()) == []
 
 
 def row(id, parent, number, content='same', path='a.md'):

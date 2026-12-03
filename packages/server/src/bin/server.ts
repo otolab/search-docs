@@ -10,7 +10,7 @@ import { readFileSync } from 'fs';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'url';
 import { FileStorage } from '@search-docs/storage';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock, isOnlyReadOnlyProcessStop } from '@search-docs/db-engine';
 import { ConfigLoader } from '@search-docs/config';
 import type { PidFileContent } from '@search-docs/types';
 import { SearchDocsServer, JsonRpcServer, WatcherProcess, EmbeddingServerProcess, diagnoseStrictConfig } from '../index.js';
@@ -32,7 +32,6 @@ export async function main(): Promise<void> {
   let shutdownRequested = false;
   let startupComplete = false;
   let releaseStorageRegistration: (() => Promise<void>) | null = null;
-  let diagnosticStopUnconfirmed = false;
   let startupEngine: DBEngine | undefined;
 
   const ensureStartupNotInterrupted = () => {
@@ -62,7 +61,7 @@ export async function main(): Promise<void> {
       else if (startupEngine) await attempt(() => startupEngine!.disconnect());
       if (embeddingServer) await attempt(() => embeddingServer!.stop());
 
-      if (errors.length === 0 && !diagnosticStopUnconfirmed && releaseStorageRegistration) {
+      if (errors.every(error => isOnlyReadOnlyProcessStop(error)) && releaseStorageRegistration) {
         await attempt(() => releaseStorageRegistration!());
       }
       if (errors.length > 0) {
@@ -100,9 +99,7 @@ export async function main(): Promise<void> {
       documentsPath: config.storage.documentsPath,
       files: config.files,
     });
-    releaseStorageRegistration = await maintenanceLock.acquireShared();
-    await diagnoseStrictConfig(config);
-    await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
+    await diagnoseStrictConfig(config, { skipDatabase: true });
     ensureStartupNotInterrupted();
     projectRootForCleanup = projectRoot;
 
@@ -159,6 +156,13 @@ export async function main(): Promise<void> {
     });
     embeddingServer = localEmbeddingServer;
     const embeddingUrl = await localEmbeddingServer.start();
+    ensureStartupNotInterrupted();
+    // モデル準備中は storage を使わず、文書領域の作成だけ shared で保護する。
+    releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
+    ensureStartupNotInterrupted();
+    await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
+    await releaseStorageRegistration();
+    releaseStorageRegistration = null;
     ensureStartupNotInterrupted();
 
     // 1. 既存PIDファイルチェック
@@ -223,6 +227,7 @@ export async function main(): Promise<void> {
     // DBエンジン初期化
     const dbEngine = new DBEngine({
       dbPath: path.resolve(projectRoot, config.storage.indexPath),
+      maintenanceLock,
       embeddingUrl,
       embeddingDimension: config.indexing.vectorDimension,
       embeddingOptions: prepareEmbeddingOptions(config.indexing.embedding),
@@ -235,6 +240,8 @@ export async function main(): Promise<void> {
     });
     startupEngine = dbEngine;
     await dbEngine.connect();
+    releaseStorageRegistration = () => dbEngine.releaseStorageRegistration();
+    await diagnoseStrictConfig(config);
 
     // SearchDocsサーバ初期化
     const searchDocsServer = new SearchDocsServer(config, storage, dbEngine, packageJson.version);
@@ -252,8 +259,7 @@ export async function main(): Promise<void> {
 
     // WatcherProcess 生成・接続
     const localWatcherProcess = new WatcherProcess(config, storage, dbEngine, async () => {
-      try { await diagnoseStrictConfig(config); }
-      catch (error) { if (error instanceof UnconfirmedProcessStopError) diagnosticStopUnconfirmed = true; throw error; }
+      await diagnoseStrictConfig(config);
     }, error => {
       console.error('安全性を確認できないためサービスを停止します:', error);
       shutdownRequested = true;
@@ -278,7 +284,6 @@ export async function main(): Promise<void> {
     console.log(`  - RPC endpoint: http://${config.server.host}:${config.server.port}/rpc`);
     console.log(`  - Mode: read-write (watcher enabled)`);
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) diagnosticStopUnconfirmed = true;
     if (!shutdownRequested) {
       console.error('Failed to start server:', error);
     }

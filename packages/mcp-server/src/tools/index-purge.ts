@@ -46,6 +46,8 @@ export function registerIndexPurgeTool(context: ToolRegistrationContext): Regist
           // 排他と未完了マーカーを保持したまま通常のモデル初期化で空の DB を作る。
           engine = new DBEngine({
             dbPath: layout.indexPath,
+            maintenancePath: layout.managementPath,
+            writeAdmissionOwner: true,
             embeddingUrl,
             embeddingDimension: config.indexing.vectorDimension,
             embeddingOptions: prepareEmbeddingOptions(config.indexing.embedding),

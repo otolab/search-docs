@@ -4,11 +4,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import SearchDocsWorker
-from schemas import get_sections_schema
+from worker import SearchDocsWorker, _is_compatible_field_type
+from schemas import get_sections_schema, WRITER_HEARTBEAT_TABLE
 
 
 @pytest.fixture
@@ -69,14 +70,14 @@ def test_ollama_restart_model_and_dimension_mismatches(tmp_path, ollama, monkeyp
     restarted.perf_logger.stop()
     ollama['digest'] = 'sha256:changed'
     changed = make_worker(tmp_path)
-    with pytest.raises(RuntimeError, match='differs from the index'):
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
         changed.init_model()
     changed.perf_logger.stop()
     ollama['digest'] = 'sha256:one'
     ollama['dimension'] = 4
     monkeypatch.setattr(sys, 'argv', ['worker', '--embedding-dimension=4'])
     changed_dimension = make_worker(tmp_path)
-    with pytest.raises(RuntimeError, match='differs from the index'):
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
         changed_dimension.init_model()
     changed_dimension.perf_logger.stop()
 
@@ -100,20 +101,71 @@ def test_ollama_requires_model_and_valid_probe(tmp_path, ollama, monkeypatch):
 def test_legacy_index_rejects_external_model_without_modifying_data(tmp_path, ollama):
     worker = make_worker(tmp_path)
     worker.db.create_table('sections', schema=get_sections_schema(3))
-    with pytest.raises(RuntimeError, match='no embedding identity'):
+    with pytest.raises(RuntimeError, match='UNKNOWN.*identity is missing'):
         worker.init_model()
     assert 'embedding_identity' not in worker.db.table_names()
     assert worker.db.open_table('sections').schema.field('vector').type.list_size == 3
     worker.perf_logger.stop()
 
 
-def test_legacy_builtin_index_is_preserved(tmp_path, ollama):
+def test_legacy_builtin_index_without_identity_is_unknown_and_unchanged(tmp_path, ollama):
     ollama['builtin'] = True
     worker = make_worker(tmp_path)
     worker.db.create_table('sections', schema=get_sections_schema(3))
-    assert worker.init_model()['model_name'] == 'ruri-v3-30m-onnx'
-    assert worker.db.open_table('embedding_identity').to_arrow().to_pylist()[0]['provider'] == 'builtin'
+    with pytest.raises(RuntimeError, match='UNKNOWN.*identity is missing'):
+        worker.preflight_model()
+    assert 'embedding_identity' not in worker.db.table_names()
+    assert worker.db.open_table('sections').count_rows() == 0
     worker.perf_logger.stop()
+
+
+def test_read_only_preflight_does_not_create_tables(tmp_path, ollama):
+    worker = make_worker(tmp_path)
+    state = worker.preflight_model()
+    assert state['requiresInitialization'] is True
+    assert state['coreReady'] is False
+    assert worker.db.table_names() == []
+    worker.perf_logger.stop()
+
+
+def test_nonempty_storage_without_tables_is_unknown(tmp_path, ollama):
+    (tmp_path / 'unrecognized-data').write_text('keep')
+    worker = make_worker(tmp_path)
+    with pytest.raises(RuntimeError, match='UNKNOWN.*no recognizable tables'):
+        worker.preflight_model()
+    assert worker.db.table_names() == []
+    worker.perf_logger.stop()
+
+
+def test_existing_valid_identity_and_tables_pass_read_only_preflight(tmp_path, ollama):
+    first = make_worker(tmp_path)
+    first.init_model()
+    first.claim_writer({'writer_id': 'writer', 'host': 'test', 'pid': 1})
+    heartbeat = first.db.open_table(WRITER_HEARTBEAT_TABLE)
+    assert str(heartbeat.schema.field('updated_at').type) == 'timestamp[us, tz=UTC]'
+    first.perf_logger.stop()
+    restarted = make_worker(tmp_path)
+    result = restarted.preflight_model()
+    assert result['coreReady'] is True
+    assert result['requiresInitialization'] is False
+    assert len(restarted.db.table_names()) == 4
+    restarted.perf_logger.stop()
+
+
+def test_heartbeat_timestamp_schema_compatibility_stays_fail_closed():
+    expected = pa.timestamp('ms')
+    assert _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('us', tz='UTC'), expected,
+    )
+    assert _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('ms'), expected,
+    )
+    assert not _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.timestamp('us', tz='America/New_York'), expected,
+    )
+    assert not _is_compatible_field_type(
+        WRITER_HEARTBEAT_TABLE, 'updated_at', pa.int64(), expected,
+    )
 
 
 def test_index_and_search_then_reject_live_model_change(tmp_path, ollama):
@@ -141,7 +193,7 @@ def test_fallback_to_builtin_cannot_reuse_ollama_index(tmp_path, ollama):
     worker.perf_logger.stop()
     ollama['builtin'] = True
     fallback = make_worker(tmp_path)
-    with pytest.raises(RuntimeError, match='differs from the index'):
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
         fallback.init_model()
     fallback.perf_logger.stop()
 

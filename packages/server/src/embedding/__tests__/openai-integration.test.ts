@@ -10,11 +10,12 @@ import { prepareEmbeddingOptions } from '../providers.js';
 
 let server: Server | undefined;
 let engine: DBEngine | undefined;
+let tempRoot: string | undefined;
 let dbPath: string | undefined;
 afterEach(async () => {
   await engine?.disconnect();
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
-  if (dbPath) await rm(dbPath, { recursive: true, force: true });
+  if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
   vi.unstubAllEnvs();
 });
 
@@ -36,8 +37,9 @@ it('indexes and searches with OpenAI-compatible embeddings and rejects a model c
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('No server address');
-  dbPath = await mkdtemp(join(tmpdir(), 'search-docs-openai-'));
-  const configPath = join(dbPath, '.search-docs.json');
+  tempRoot = await mkdtemp(join(tmpdir(), 'search-docs-openai-'));
+  dbPath = join(tempRoot, 'index');
+  const configPath = join(tempRoot, '.search-docs.json');
   vi.stubEnv('TEST_OPENAI_KEY', 'secret-test-key');
   await writeFile(configPath, JSON.stringify({ indexing: { vectorDimension: 3, embedding: { provider: 'openai-compatible', baseUrl: `http://127.0.0.1:${address.port}/v1`, model: 'example', apiKey: '${env:TEST_OPENAI_KEY}' } } }));
   const config = await ConfigLoader.load(configPath);
@@ -59,13 +61,11 @@ it('indexes and searches with OpenAI-compatible embeddings and rejects a model c
   await engine.disconnect();
   engine = new DBEngine({ ...options, embeddingUrl: `http://127.0.0.1:${address.port}/other` });
   const mismatch = await Promise.allSettled([engine.connect(), engine.waitForConnection()]);
-  expect(mismatch.every((result) => result.status === 'rejected')).toBe(true);
-  expect(engine.getConnectionState().error?.message).toContain('differs from the index');
+  expect(mismatch.every((result) => result.status === 'rejected' && String(result.reason).includes('differs from the configured model'))).toBe(true);
   await engine.disconnect();
   engine = new DBEngine({ ...options, embeddingOptions: { ...options.embeddingOptions, model: 'different' }, embeddingModel: 'different' });
   const results = await Promise.allSettled([engine.connect(), engine.waitForConnection()]);
-  expect(results.every((result) => result.status === 'rejected')).toBe(true);
-  expect(engine.getConnectionState().error?.message).toContain('differs from the index');
+  expect(results.every((result) => result.status === 'rejected' && String(result.reason).includes('differs from the configured model'))).toBe(true);
 }, 30000);
 
 it('rejects a redirect during Python worker initialization without forwarding the key', async () => {
@@ -89,7 +89,8 @@ it('rejects a redirect during Python worker initialization without forwarding th
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('No server address');
-  dbPath = await mkdtemp(join(tmpdir(), 'search-docs-redirect-'));
+  tempRoot = await mkdtemp(join(tmpdir(), 'search-docs-redirect-'));
+  dbPath = join(tempRoot, 'index');
   const embedding = { provider: 'openai-compatible' as const, baseUrl: `http://127.0.0.1:${address.port}/v1`, model: 'example', apiKey: 'secret-test-key' };
   try {
     const process = new EmbeddingServerProcess({ embedding, dimension: 3 });
@@ -97,8 +98,9 @@ it('rejects a redirect during Python worker initialization without forwarding th
     engine = new DBEngine({ dbPath, embeddingUrl, embeddingDimension: 3, embeddingProvider: embedding.provider, embeddingOptions: prepareEmbeddingOptions(embedding) });
     const results = await Promise.allSettled([engine.connect(), engine.waitForConnection()]);
     expect(results.every((result) => result.status === 'rejected')).toBe(true);
-    expect(engine.getConnectionState().error?.message).toContain('HTTP 302');
-    expect(engine.getConnectionState().error?.message).not.toContain('secret-test-key');
+    const failureMessages = results.map((result) => result.status === 'rejected' ? String(result.reason) : '');
+    expect(failureMessages.every((message) => message.includes('HTTP 302'))).toBe(true);
+    expect(failureMessages.every((message) => !message.includes('secret-test-key'))).toBe(true);
     expect(targetRequests).toEqual([]);
   } finally {
     await new Promise<void>((resolve) => target.close(() => resolve()));

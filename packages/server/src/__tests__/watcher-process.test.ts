@@ -156,6 +156,40 @@ describe('WatcherProcess heartbeat failure handling', () => {
 });
 
 describe('WatcherProcess recovery and shutdown', () => {
+  it('UNSTABLE 解消後に自分の writer 権限を解放して再選挙する', async () => {
+    const db = {
+      isWriteAdmissionOpen: vi.fn(async () => true),
+      getWriterHeartbeat: vi.fn(),
+      releaseWriter: vi.fn(async () => ({ success: true })),
+      claimWriter: vi.fn(async () => ({ success: true })),
+    };
+    const instance = new WatcherProcess(createConfig(), {} as FileStorage, db as unknown as DBEngine);
+    const internal = instance as unknown as {
+      writerId: string;
+      writerState: string;
+      rejoinElectionAfterUnstable: boolean;
+      unstableWriteAdmissionClosed: boolean;
+      sleep: (ms: number) => Promise<void>;
+      checkAndClaimMaster: () => Promise<void>;
+      transitionToWatching: () => Promise<void>;
+    };
+    internal.writerState = 'sleeping';
+    internal.rejoinElectionAfterUnstable = true;
+    internal.unstableWriteAdmissionClosed = false;
+    internal.sleep = async () => {};
+    internal.transitionToWatching = vi.fn(async () => {});
+    db.getWriterHeartbeat
+      .mockResolvedValueOnce(heartbeatFor(internal.writerId))
+      .mockResolvedValueOnce(heartbeatFor(internal.writerId));
+
+    await internal.checkAndClaimMaster();
+
+    expect(db.releaseWriter).toHaveBeenCalledWith({ writerId: internal.writerId });
+    expect(db.claimWriter).toHaveBeenCalledOnce();
+    expect(internal.transitionToWatching).toHaveBeenCalledOnce();
+    expect(internal.rejoinElectionAfterUnstable).toBe(false);
+  });
+
   it('limits asynchronous warning publications and cancels the timer on stop', async () => {
     vi.useFakeTimers();
     const db = { updateHeartbeat: vi.fn(async () => {}), releaseWriter: vi.fn(async () => ({ success: true })), disconnect: vi.fn() };

@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -125,6 +125,109 @@ describe('index deletion with LanceDB', () => {
     }
   }, 60000);
 });
+
+it('UNSTABLE write rejection re-elects a writer and completes the same request', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'unstable-retry-db-'));
+  const project = join(root, 'project');
+  await mkdir(project);
+  const server = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/health') { res.end(JSON.stringify({ model: 'test', vectorDimension: 256 })); return; }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const input = JSON.parse(Buffer.concat(chunks).toString()) as { input: string[] };
+    res.end(JSON.stringify({ embeddings: input.input.map(() => Array(256).fill(0.1)) }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+  const dbPath = join(root, 'db');
+  const managementPath = join(root, '.db.search-docs-maintenance');
+  const incompletePath = join(managementPath, 'incomplete');
+  const db = new DBEngine({ dbPath, embeddingUrl: `http://127.0.0.1:${port}` });
+  const storage = new FileStorage({ basePath: join(root, 'documents') });
+  const config = {
+    version: '1.0', project: { name: 'unstable-retry', root: project },
+    files: { sources: ['**/*.md'], exclude: [], ignoreGitignore: false, maxFileSize: 100000 },
+    indexing: { maxTokensPerSection: 2000, minTokensForSplit: 100, maxDepth: 3, vectorDimension: 256, embeddingModel: 'test' },
+    storage: { indexPath: dbPath },
+    watcher: { enabled: false, debounceMs: 10, awaitWriteFinishMs: 10 },
+    worker: { enabled: true, interval: 60000, maxConcurrent: 1 },
+  } as unknown as SearchDocsConfig;
+  const constants = WatcherProcess as unknown as Record<string, number>;
+  const jitter = constants.CLAIM_JITTER_MAX_MS;
+  const delay = constants.CLAIM_READBACK_DELAY_MS;
+  constants.CLAIM_JITTER_MAX_MS = 0;
+  constants.CLAIM_READBACK_DELAY_MS = 0;
+  let watcher: WatcherProcess | undefined;
+  try {
+    await db.connect();
+    watcher = new WatcherProcess(config, storage, db);
+    const internal = watcher as unknown as {
+      writerId: string;
+      writerState: string;
+      splitter: ConstructorParameters<typeof IndexWorker>[0]['splitter'];
+      indexWorker: IndexWorker;
+      startupSyncWorker: { startSync: () => void; waitForSync: () => Promise<void> };
+      handleFileChange: (event: { type: 'add'; path: string; timestamp: Date }) => Promise<void>;
+      checkAndClaimMaster: () => Promise<void>;
+    };
+    internal.startupSyncWorker = { startSync: () => {}, waitForSync: async () => {} };
+    const claimWriter = vi.spyOn(db, 'claimWriter');
+    const releaseWriter = vi.spyOn(db, 'releaseWriter');
+    await internal.checkAndClaimMaster();
+    expect(internal.writerState).toBe('watching');
+
+    await writeFile(join(project, 'retry.md'), '# Retry after stability\n\nSame request, later writer.');
+    await internal.handleFileChange({ type: 'add', path: 'retry.md', timestamp: new Date() });
+    const [request] = await db.findIndexRequests({ documentPath: 'retry.md', status: 'pending' });
+    expect(request).toBeDefined();
+
+    const addSections = vi.spyOn(db, 'addSections');
+    const updateIndexRequest = db.updateIndexRequest.bind(db);
+    let injectUnstableOnce = true;
+    vi.spyOn(db, 'updateIndexRequest').mockImplementation(async (id, updates) => {
+      const result = await updateIndexRequest(id, updates);
+      if (injectUnstableOnce && id === request.id && updates.status === 'processing') {
+        injectUnstableOnce = false;
+        await mkdir(incompletePath);
+      }
+      return result;
+    });
+    await expect(internal.indexWorker.processNextRequests()).resolves.toBeUndefined();
+    await expect(addSections.mock.results[0].value).rejects.toMatchObject({
+      name: 'WriteAdmissionClosedError',
+    });
+    await vi.waitFor(() => expect(internal.writerState).toBe('sleeping'));
+    expect(addSections).toHaveBeenCalledOnce();
+    await access(incompletePath);
+    expect((await db.findIndexRequests({ documentPath: 'retry.md' })).find(item => item.id === request.id)?.status).toBe('processing');
+
+    await rmdir(incompletePath);
+    await internal.checkAndClaimMaster();
+    expect(internal.writerState).toBe('watching');
+    expect(releaseWriter).toHaveBeenCalledWith({ writerId: internal.writerId });
+    expect(claimWriter).toHaveBeenCalledTimes(2);
+    expect((await db.findIndexRequests({ documentPath: 'retry.md' })).find(item => item.id === request.id)?.status).toBe('pending');
+
+    await internal.indexWorker.processNextRequests();
+    expect(addSections).toHaveBeenCalledTimes(2);
+    expect((await db.findIndexRequests({ documentPath: 'retry.md' })).find(item => item.id === request.id)?.status).toBe('completed');
+    expect((await db.getSectionsByPath('retry.md')).sections.length).toBeGreaterThan(0);
+    expect((await storage.get('retry.md'))?.content).toContain('Same request, later writer.');
+  } finally {
+    try {
+      await rm(incompletePath, { recursive: true, force: true });
+      if (watcher) await watcher.stop();
+      else await db.disconnect();
+    } finally {
+      constants.CLAIM_JITTER_MAX_MS = jitter;
+      constants.CLAIM_READBACK_DELAY_MS = delay;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+}, 60000);
 
 it('hands over between independent Node writers using the same LanceDB', async () => {
   const { fork } = await import('node:child_process');

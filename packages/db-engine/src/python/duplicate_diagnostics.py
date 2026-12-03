@@ -89,7 +89,11 @@ def diagnose(db, max_rows=MAX_ROWS, max_bytes=MAX_BYTES):
 if __name__ == '__main__':
     import json
     import sys
+    from pathlib import Path
 
     if len(sys.argv) != 2:
         raise SystemExit('usage: duplicate_diagnostics.py DB_PATH')
-    print(json.dumps(diagnose(connect_lancedb(sys.argv[1])), ensure_ascii=False))
+    index = Path(sys.argv[1])
+    if index.is_symlink() or not index.is_dir():
+        raise SystemExit(f'Read-only index is not a regular directory: {index}')
+    print(json.dumps(diagnose(connect_lancedb(str(index))), ensure_ascii=False))
