@@ -39,7 +39,7 @@ describe.skipIf(process.platform === 'win32')('CLI 再構築と purge の実プ�
     if (!address || typeof address === 'string') throw new Error('listen failed');
     const url = `http://127.0.0.1:${address.port}`;
     const executable = path.resolve('dist/index.js');
-    const run = (...args: string[]) => promisify(execFile)(process.execPath, [executable, ...args], { cwd: root, env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache', EMBEDDING_URL: url }, maxBuffer: 4 * 1024 * 1024, timeout: 30000 });
+    const run = (...args: string[]) => promisify(execFile)(process.execPath, [executable, ...args], { cwd: root, env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? path.join(root, '.uv-cache'), EMBEDDING_URL: url }, maxBuffer: 4 * 1024 * 1024, timeout: 30000 });
     try {
       await mkdir(path.join(root, '.search-docs/index'), { recursive: true });
       await writeFile(path.join(root, 'source.md'), '# Title\n\nDocument');
@@ -83,11 +83,11 @@ describe.skipIf(process.platform === 'win32')('CLI 再構築と purge の実プ�
         expect(failure.stderr).toContain('zero vector');
       }
       const lock = new MaintenanceLock(path.join(root, '.search-docs/.search-docs-maintenance'));
-      await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+      await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
       failEmbedding = false;
       await run('index', 'recreate', '--confirm-isolated');
-      const release = await lock.acquireShared();
-      await release();
+      const lease = await lock.acquireExclusive({ requireComplete: true });
+      await lease.release();
       const provider = { provider: 'openai-compatible', baseUrl: `${url}/v1`, model: 'test-model', apiKey: 'test-key' };
       const previousIndex = await readdir(path.join(root, '.search-docs/index'));
       const versions = path.join(root, '.search-docs/index/sections.lance/_versions');

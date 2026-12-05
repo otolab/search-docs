@@ -6,10 +6,10 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { stopProcessTree } from './process-tree.js';
-import { MaintenanceLock, StorageInUseError, type ExclusiveMaintenance } from './maintenance-lock.js';
+import { MaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';
 import { assertWriteAdmitted, deactivateUnstableOwner, isUnstableOwner, isWriteAdmissionOpen } from './write-admission.js';
 
-/** DB 子プロセスの停止を確認できず、保護登録または保守の排他を維持する必要がある。 */
+/** DB 子プロセスの停止を確認できない。例外保守では排他の維持が必要。 */
 export class UnconfirmedProcessStopError extends Error {
   constructor(cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -26,7 +26,7 @@ export class ReadOnlyProcessStopError extends UnconfirmedProcessStopError {
   }
 }
 
-/** 複合エラー内の実際の停止未確認を検出する。登録 cleanup の失敗とは区別する。 */
+/** 複合エラー内の実際の停止未確認を検出する。 */
 export function hasUnconfirmedProcessStop(error: unknown): boolean {
   const pending: unknown[] = [error];
   const seen = new Set<unknown>();
@@ -39,17 +39,6 @@ export function hasUnconfirmedProcessStop(error: unknown): boolean {
     pending.push(current.cause);
   }
   return false;
-}
-
-/** cleanup の失敗が readOnly child の停止未確認だけであることを確認する。 */
-export function isOnlyReadOnlyProcessStop(error: unknown, seen = new Set<unknown>()): boolean {
-  if (!(error instanceof Error) || seen.has(error)) return false;
-  seen.add(error);
-  if (error instanceof ReadOnlyProcessStopError) return !hasUnconfirmedWritableProcessStop(error.cause);
-  if (error instanceof AggregateError) {
-    return error.errors.length > 0 && error.errors.every(item => isOnlyReadOnlyProcessStop(item, new Set(seen)));
-  }
-  return error.cause !== undefined && isOnlyReadOnlyProcessStop(error.cause, seen);
 }
 
 /** readOnly child の失敗を除き、複合エラー内の writable 停止未確認を検出する。 */
@@ -154,14 +143,11 @@ export interface DBEngineOptions {
    */
   readOnly?: boolean;
 
-  /** strict 起動では identity を含む管理 lock を呼び出し元から渡す。 */
+  /** strict 起動では管理 lock を呼び出し元から渡す。 */
   maintenanceLock?: MaintenanceLock;
 
   /** transaction-based maintenance から管理 lock の配置を渡す。 */
   maintenancePath?: string;
-
-  /** 保守処理の管理パス（readOnly 接続では lock を取得しない）。 */
-  maintenanceLease?: ExclusiveMaintenance;
 
   /** 排他 lease を保持する保守処理からのみ指定する。 */
   writeAdmissionOwner?: boolean;
@@ -393,9 +379,7 @@ export class DBEngine extends EventEmitter {
   private pendingRequests = new Map<number, PendingRequest>();
   private isReady = false;
   private buffer = ''; // 受信データのバッファ
-  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions' | 'maintenanceLock' | 'maintenancePath' | 'maintenanceLease' | 'writeAdmissionOwner'>;
-  private storageRegistrationRelease: (() => Promise<void>) | null = null;
-  private retainStorageRegistration = false;
+  private options: Pick<Required<DBEngineOptions>, 'embeddingUrl' | 'dbPath' | 'maxBatchTokens'> & Pick<DBEngineOptions, 'readOnly' | 'embeddingDimension' | 'embeddingProvider' | 'embeddingModel' | 'embeddingApiKey' | 'embeddingOptions' | 'maintenanceLock' | 'maintenancePath' | 'writeAdmissionOwner'>;
   private initializedModel: EmbeddingModelResult | null = null;
   private preparedSnapshot: EmbeddingIdentity | undefined;
   private connectionOperation: Promise<void> | null = null;
@@ -449,7 +433,6 @@ export class DBEngine extends EventEmitter {
       readOnly: options.readOnly,
       maintenanceLock: options.maintenanceLock,
       maintenancePath: options.maintenancePath,
-      maintenanceLease: options.maintenanceLease,
       writeAdmissionOwner: options.writeAdmissionOwner,
     };
     this.pythonMaxMemoryMB = options.pythonMaxMemoryMB ?? null;
@@ -481,13 +464,11 @@ export class DBEngine extends EventEmitter {
       if (this.worker && this.connectionState === 'ready') return;
       if (this.worker) return this.connectedPromise;
       this.resetConnectionPromiseIfNeeded();
-      this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
       try {
         await this.connectInternal({ skipInitModel: true });
       } catch (error) {
-        if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
         try { await this.disconnect(); }
-        catch (stopError) { throw cleanupFailure(error, stopError, 'DB 接続と worker / 登録の cleanup に失敗しました'); }
+        catch (stopError) { throw cleanupFailure(error, stopError, 'DB 接続と worker の cleanup に失敗しました'); }
         throw error;
       }
       return;
@@ -566,57 +547,39 @@ export class DBEngine extends EventEmitter {
       let recheckedAfterExclusive = false;
       while (true) {
         if (!this.worker) {
+          // 他の bootstrap が途中で index を非空にしていても、完了後に診断する。
           await lock.waitForExclusive();
           if (await this.isIndexDirectoryEmpty()) {
-            let lease: ExclusiveMaintenance | null | undefined;
-            try {
-              lease = await lock.tryAcquireBootstrapExclusive();
-            } catch (error) {
-              if (!(error instanceof StorageInUseError)) throw error;
-              if (await this.isIndexDirectoryEmpty()) {
-                await lock.waitForUsersToExit();
-              }
-              continue;
-            }
-            if (!lease) {
-              await lock.waitForExclusive();
-              continue;
-            }
-            const existingCandidate = await this.bootstrapUnderExclusive(lease);
-            // 既存候補は shared の read-only worker で初めて正常性を判断する。
-            this.storageRegistrationRelease = await lock.acquireSharedAfterExclusiveWait();
-            if (existingCandidate) await this.diagnoseExistingUnderShared();
-            await this.connectInternal({ skipInitModel: true, deferInitModel: true });
+            const lease = await lock.acquireBootstrapExclusive();
+            await this.bootstrapUnderExclusive(lease);
             recheckedAfterExclusive = true;
-          } else {
-            this.storageRegistrationRelease = await lock.acquireSharedAfterExclusiveWait();
-            await this.connectInternal({ skipInitModel: true, deferInitModel: true });
           }
+          // 通常 worker は初期化を抑止して既存 DB を開き、選挙後も再利用する。
+          await this.connectInternal({ skipInitModel: true, deferInitModel: true });
         }
 
         // 現在の identity と DB を照合する。OpenAI 互換の identity は設定由来で可用性を保証しない。
         const preflight = await this.preflightInitialization(true, undefined, this.preparedSnapshot);
         if (!preflight.requiresInitialization) {
           if (!preflight.coreReady || !preflight.success) {
-            throw new Error('shared 登録後に DB 状態が変わりました。初期化をやり直してください');
+            throw new Error('DB 状態を非変更で確認できません。初期化をやり直してください');
           }
           this.initializedModel = { success: preflight.success, model_name: preflight.model_name, dimension: preflight.dimension };
           this.finishInitialization();
           return;
         }
-        if (recheckedAfterExclusive) throw new Error('排他取得後の shared 再診断で DB 初期化状態を確認できません');
-        // 生存 worker を shared 登録で保護したまま停止し、停止確認後に登録を解放する。
+        if (recheckedAfterExclusive) throw new Error('排他取得後の再診断で DB 初期化状態を確認できません');
+        // 例外の初期化に切り替える前に、この worker の停止を確認する。
         await this.disconnect();
       }
     } catch (error) {
       this.connectionState = 'error';
       this.connectionError = error instanceof Error ? error : new Error(String(error));
       this.rejectConnected(this.connectionError);
-      if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
       try {
         await this.disconnect();
       } catch (stopError) {
-        throw cleanupFailure(error, stopError, 'DB 接続と worker / 登録の cleanup に失敗しました');
+        throw cleanupFailure(error, stopError, 'DB 接続と worker の cleanup に失敗しました');
       }
       throw error;
     }
@@ -666,21 +629,6 @@ export class DBEngine extends EventEmitter {
     }, () => retainExclusive);
   }
 
-  private async diagnoseExistingUnderShared(): Promise<void> {
-    const diagnostic = new DBEngine({
-      ...this.options,
-      readOnly: true,
-      maintenanceLock: this.getMaintenanceLock(),
-      maintenanceLease: undefined,
-      writeAdmissionOwner: false,
-    });
-    // 親の writable 登録下で診断するが、readOnly worker 自身は登録しない。
-    diagnostic.preparedSnapshot = this.preparedSnapshot;
-    // connect 自身が失敗時の worker cleanup を行う。
-    await diagnostic.connect();
-    await diagnostic.disconnect();
-  }
-
   private createConnectionPromise(): Promise<void> {
     this.connectedSettled = false;
     const promise = new Promise<void>((resolve, reject) => {
@@ -701,7 +649,6 @@ export class DBEngine extends EventEmitter {
     const name = path.basename(indexPath);
     return this.options.maintenanceLock?.managementPath
       ?? this.options.maintenancePath
-      ?? this.options.maintenanceLease?.managementPath
       ?? path.join(path.dirname(indexPath), name === 'index' ? '.search-docs-maintenance' : `.${name}.search-docs-maintenance`);
   }
 
@@ -855,8 +802,9 @@ export class DBEngine extends EventEmitter {
       pythonArgs.push(`--max-batch-tokens=${this.options.maxBatchTokens}`);
     }
 
-    // read-onlyオプションを追加
-    if (this.options.readOnly) {
+    // 通常接続は初期化を抑止し、同 worker を選挙後の通常 write に再利用する。
+    // Python の --read-only は mutation の認可や LanceDB の強制 read-only ではない。
+    if (this.options.readOnly || (options?.deferInitModel && !this.isWriteAdmissionOwner())) {
       pythonArgs.push('--read-only');
     }
 
@@ -1205,25 +1153,22 @@ export class DBEngine extends EventEmitter {
         return this.initializedModel;
       }
 
-      // 旧 worker を停止確認してから shared 登録を解放し、非原子的に排他へ切り替える。
+      // 旧 worker を停止確認してから例外の排他へ切り替える。
       await this.disconnect();
       this.connectionState = 'initializing_model';
       const lease = await this.getMaintenanceLock().acquireBootstrapExclusive();
-      const existingCandidate = await this.bootstrapUnderExclusive(lease);
+      await this.bootstrapUnderExclusive(lease);
       try {
-        this.storageRegistrationRelease = await this.getMaintenanceLock().acquireSharedAfterExclusiveWait();
-        if (existingCandidate) await this.diagnoseExistingUnderShared();
         await this.connectInternal({ skipInitModel: true, deferInitModel: true });
         const verified = await this.preflightInitialization(true, undefined, this.preparedSnapshot) as InitializationPreflight & EmbeddingModelResult;
         if (!verified.coreReady || verified.requiresInitialization || !verified.success) {
-          throw new Error('shared 登録後の DB 検証に失敗しました');
+          throw new Error('初期化後の DB 検証に失敗しました');
         }
         this.initializedModel = { success: verified.success, model_name: verified.model_name, dimension: verified.dimension };
       } catch (error) {
-        if (hasUnconfirmedWritableProcessStop(error)) this.retainStorageRegistrationOnDisconnect();
         try { await this.disconnect(); }
         catch (stopError) {
-          throw cleanupFailure(error, stopError, '初期化後の共有接続と worker / 登録の cleanup に失敗しました');
+          throw cleanupFailure(error, stopError, '初期化後の接続と worker の cleanup に失敗しました');
         }
         throw error;
       }
@@ -1349,32 +1294,14 @@ export class DBEngine extends EventEmitter {
         try { await stopProcessTree(group); this.diagnosticGroups.delete(group); }
         catch (error) { detachReadOnlyChild(group); failures.push(new ReadOnlyProcessStopError(error)); }
       }
-      if (!this.retainStorageRegistration && this.storageRegistrationRelease) {
-        try { await this.releaseStorageRegistration(); }
-        catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          failures.push(new Error(`Python worker 停止後の共有登録 cleanup に失敗しました: ${detail}`, { cause: error }));
-        }
-      }
       this.connectionState = 'disconnected';
       this.connectionError = null;
       if (failures.length === 1) throw failures[0];
-      if (failures.length) throw new AggregateError(failures, '診断 worker の停止または登録 cleanup に失敗しました');
+      if (failures.length) throw new AggregateError(failures, '診断 worker の停止に失敗しました');
     })();
     this.disconnectPromise = stopping;
     void stopping.then(() => { this.disconnectPromise = null; }, () => {});
     return stopping;
-  }
-
-  async releaseStorageRegistration(): Promise<void> {
-    if (!this.storageRegistrationRelease) return;
-    const release = this.storageRegistrationRelease;
-    await release();
-    this.storageRegistrationRelease = null;
-  }
-
-  retainStorageRegistrationOnDisconnect(): void {
-    this.retainStorageRegistration = true;
   }
 
   async isWriteAdmissionOpen(): Promise<boolean> {
@@ -2034,4 +1961,4 @@ export class DBEngine extends EventEmitter {
 
 export default DBEngine;
 
-export { MaintenanceLock, acquireStandardStorageRegistration, strictMaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';
+export { MaintenanceLock, strictMaintenanceLock, type ExclusiveMaintenance } from './maintenance-lock.js';

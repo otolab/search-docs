@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { strictMaintenanceLock } from '@search-docs/db-engine';
-import { DEFAULT_CONFIG } from '@search-docs/types';
 
 describe.skipIf(process.platform === 'win32')('MCP 実プロセスの保守手順', () => {
   it('受理済み MCP 要求を待って実サービスを停止し、排他を確認して再開する', async () => {
@@ -22,7 +20,7 @@ describe.skipIf(process.platform === 'win32')('MCP 実プロセスの保守手�
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [path.resolve('test-fixtures/maintenance-mcp.mjs'), root, `http://127.0.0.1:${address.port}`],
-      stderr: 'pipe', env: { ...process.env as Record<string, string>, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache' },
+      stderr: 'pipe', env: { ...process.env as Record<string, string>, UV_NO_SYNC: '1', UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? path.join(root, '.uv-cache') },
     });
     const client = new Client({ name: 'integration-test', version: '1' });
     try {
@@ -40,16 +38,6 @@ describe.skipIf(process.platform === 'win32')('MCP 実プロセスの保守手�
       const maintenanceResult = await maintenance;
       expect(maintenanceResult.isError, JSON.stringify(maintenanceResult)).not.toBe(true);
       expect((await client.callTool({ name: 'probe', arguments: {} })).isError).not.toBe(true);
-      const competing = await (await strictMaintenanceLock({
-        projectRoot: root,
-        indexPath: DEFAULT_CONFIG.storage.indexPath,
-        documentsPath: DEFAULT_CONFIG.storage.documentsPath,
-        files: { ...DEFAULT_CONFIG.files, sources: [], respectGitignore: false },
-      })).acquireShared();
-      try {
-        expect((await client.callTool({ name: 'index_purge', arguments: { confirmIsolated: true } })).isError).toBe(true);
-        expect((await client.callTool({ name: 'probe', arguments: {} })).isError).not.toBe(true);
-      } finally { await competing(); }
     } finally {
       await client.close();
       await new Promise<void>((resolve, reject) => embedding.close(error => error ? reject(error) : resolve()));

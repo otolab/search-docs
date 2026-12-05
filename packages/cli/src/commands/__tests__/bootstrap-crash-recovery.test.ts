@@ -6,7 +6,7 @@ import { access, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { DBEngine } from '@search-docs/db-engine';
+import { DBEngine, MaintenanceLock } from '@search-docs/db-engine';
 import { DEFAULT_CONFIG } from '@search-docs/types';
 
 function waitForBootstrapPause(child: ChildProcess): Promise<{ workerPid: number; stderr: string }> {
@@ -45,6 +45,19 @@ function waitForBootstrapPause(child: ChildProcess): Promise<{ workerPid: number
     child.once('error', onError);
     timer = setTimeout(() => finish(new Error(`bootstrap pause を待てませんでした: ${stderr}`)), 45_000);
   });
+}
+
+async function waitForWorkerGroupExit(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (true) {
+    try { process.kill(-pid, 0); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`試験 worker group の停止を確認できません: ${pid}`);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 }
 
 describe.skipIf(process.platform === 'win32')('bootstrap crash recovery', () => {
@@ -120,6 +133,10 @@ await engine.connect();
     const env = { ...childBaseEnv, EMBEDDING_URL: embeddingUrl, UV_NO_SYNC: '1' };
     let bootstrap: ChildProcess | undefined;
     let workerPid: number | undefined;
+    let childSpawned = false;
+    let workerSignalSent = false;
+    let workerCheckAttempted = false;
+    let workerGroupStopped = false;
     try {
       bootstrap = spawn(process.execPath, ['--input-type=module', '-e', childScript, indexPath, embeddingUrl], {
         cwd: root,
@@ -127,6 +144,7 @@ await engine.connect();
         stdio: ['ignore', 'pipe', 'pipe'],
         env,
       });
+      childSpawned = true;
       const paused = await waitForBootstrapPause(bootstrap);
       workerPid = paused.workerPid;
       await access(path.join(managementPath, 'incomplete'));
@@ -138,10 +156,17 @@ await engine.connect();
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       }
+      workerSignalSent = true;
       await bootstrapExit;
+      await expect(access(path.join(managementPath, 'incomplete'))).resolves.toBeUndefined();
+      await expect(access(path.join(managementPath, 'exclusive'))).resolves.toBeUndefined();
+      await expect(new MaintenanceLock(managementPath).acquireExclusive()).rejects.toThrow(/保守操作/);
+      workerCheckAttempted = true;
+      await waitForWorkerGroupExit(workerPid);
+      workerGroupStopped = true;
       bootstrap = undefined;
 
-      // 文書に記載した手順どおり、停止を確認した後に残存 exclusive だけを除去する。
+      // 試験では worker group に SIGKILL を送った。実運用では全アクセスの停止確認後に限り除去する。
       await rmdir(path.join(managementPath, 'exclusive'));
       const rejected = new DBEngine({ dbPath: indexPath, embeddingUrl });
       await expect(rejected.connect()).rejects.toThrow(/未完了/);
@@ -165,19 +190,32 @@ await engine.connect();
       await expect(access(path.join(managementPath, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
-      if (bootstrap && bootstrap.exitCode === null && bootstrap.signalCode === null) {
-        const bootstrapExit = once(bootstrap, 'exit');
-        bootstrap.kill('SIGKILL');
-        if (workerPid) {
-          try { process.kill(-workerPid, 'SIGKILL'); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      try {
+        if (bootstrap && bootstrap.exitCode === null && bootstrap.signalCode === null) {
+          const bootstrapExit = once(bootstrap, 'exit');
+          bootstrap.kill('SIGKILL');
+          if (workerPid && !workerSignalSent) {
+            try { process.kill(-workerPid, 'SIGKILL'); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+            }
+            workerSignalSent = true;
           }
+          await bootstrapExit;
         }
-        await bootstrapExit;
+        if (workerPid && workerSignalSent && !workerCheckAttempted) {
+          workerCheckAttempted = true;
+          await waitForWorkerGroupExit(workerPid);
+          workerGroupStopped = true;
+        }
+      } finally {
+        await new Promise<void>((resolve, reject) => embedding.close(error => error ? reject(error) : resolve()));
+        if (!childSpawned || workerGroupStopped) {
+          await rm(root, { recursive: true, force: true });
+        } else {
+          console.error(`試験 worker の停止を確認できないため一時領域を保持します: ${root}`);
+        }
       }
-      await new Promise<void>((resolve, reject) => embedding.close(error => error ? reject(error) : resolve()));
-      await rm(root, { recursive: true, force: true });
     }
   }, 90_000);
 });

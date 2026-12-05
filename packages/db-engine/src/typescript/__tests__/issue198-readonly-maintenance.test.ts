@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DBEngine } from '../index.js';
@@ -27,7 +27,7 @@ describe.skipIf(process.platform === 'win32')('readOnly maintenance independence
       await lease.markIncomplete();
       await normal.connect();
       await skip.connect({ skipInitModel: true });
-      expect(await readdir(path.join(root, 'control', 'users'))).toEqual([]);
+      await expect(access(path.join(root, 'control', 'users'))).rejects.toMatchObject({ code: 'ENOENT' });
       await normal.disconnect(); await skip.disconnect();
       await lease.complete(); await lease.release(); lease = undefined;
     } finally {

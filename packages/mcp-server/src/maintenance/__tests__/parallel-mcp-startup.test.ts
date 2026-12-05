@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { strictMaintenanceLock } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock } from '@search-docs/db-engine';
 import { DEFAULT_CONFIG } from '@search-docs/types';
 
 describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
@@ -96,9 +96,23 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
         projectRoot: root,
         indexPath: config.storage.indexPath,
         documentsPath: config.storage.documentsPath,
-        files: config.files,
       });
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      // 稼働中の通常サーバは例外排他を塞がない。marker 中の新規 write / claim は拒否する。
+      const diagnostic = new DBEngine({ dbPath: path.resolve(root, config.storage.indexPath), readOnly: true });
+      await diagnostic.connect({ skipInitModel: true });
+      const lease = await lock.acquireExclusive();
+      try {
+        await lease.markIncomplete();
+        await expect(diagnostic.claimWriter({ writerId: 'test', host: 'test', pid: process.pid }))
+          .rejects.toMatchObject({ name: 'WriteAdmissionClosedError' });
+        await expect(diagnostic.createIndexRequest({ documentPath: 'marker-test.md', documentHash: 'test' }))
+          .rejects.toMatchObject({ name: 'WriteAdmissionClosedError' });
+        await expect(clients[0].listTools()).resolves.toBeDefined();
+        await lease.complete();
+      } finally {
+        await lease.release();
+        await diagnostic.disconnect();
+      }
 
       const healthRequested = new Promise<void>(resolve => healthRequests.push(resolve));
       killedStartup = spawn(process.execPath, [path.resolve('dist/server.js'), '--project-dir', root], {

@@ -31,27 +31,34 @@ describe.skipIf(!posix)('DB ワーカーのプロセスグループ停止', () =
       await stopProcessTree(worker, 3000);
       expect(Date.now() - started).toBeGreaterThanOrEqual(200);
     } finally {
-      try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* 終了済み */ }
+      if (worker.exitCode === null && worker.signalCode === null) {
+        const exited = once(worker, 'exit');
+        try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* test child only */ }
+        await exited;
+      }
     }
   });
 
-  it('停止を確認できない場合、共有登録を維持する', async () => {
+  it('通常 worker の停止未確認を報告する', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'worker-stop-'));
     const lock = new MaintenanceLock(path.join(root, 'control'));
-    const release = await lock.acquireShared();
     const worker = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);"], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       await once(worker.stdout!, 'data');
       await expect(stopProcessTree(worker, 100)).rejects.toThrow(/終了を確認できません/);
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      const during = await lock.acquireExclusive();
+      await during.release();
       process.kill(-worker.pid!, 'SIGKILL');
       await once(worker, 'exit');
       await stopProcessTree(worker, 1000);
-      await release();
       const exclusive = await lock.acquireExclusive();
       await exclusive.release();
     } finally {
-      try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* 終了済み */ }
+      if (worker.exitCode === null && worker.signalCode === null) {
+        const exited = once(worker, 'exit');
+        try { process.kill(-worker.pid!, 'SIGKILL'); } catch { /* test child only */ }
+        await exited;
+      }
       await rm(root, { recursive: true, force: true });
     }
   });

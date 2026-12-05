@@ -45,7 +45,7 @@ describe.skipIf(process.platform === 'win32')('bootstrap endpoint failure', () =
     }
   }, 45000);
 
-  it('実 worker の明示 initModel は停止後に再起動し、初期化後に shared を保持する', async () => {
+  it('実 worker の明示 initModel は停止後に再起動し、通常接続は登録しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-init-real-'));
     const management = path.join(root, 'maintenance');
     const endpoint = createServer((_request, response) => {
@@ -67,7 +67,8 @@ describe.skipIf(process.platform === 'win32')('bootstrap endpoint failure', () =
       expect(internal.worker?.pid).not.toBe(oldPid);
       await expect(access(path.join(management, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
       const { MaintenanceLock } = await import('../maintenance-lock.js');
-      await expect(new MaintenanceLock(management).acquireExclusive()).rejects.toThrow(/使用中/);
+      const lease = await new MaintenanceLock(management).acquireExclusive();
+      await lease.release();
     } finally {
       await engine.disconnect();
       await new Promise<void>((resolve, reject) => endpoint.close(error => error ? reject(error) : resolve()));

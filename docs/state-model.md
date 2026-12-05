@@ -51,22 +51,22 @@ MCPサーバは**SearchDocsServerをin-processで直接保持**します。HTTP�
 
 **readOnly:** 検索や診断の readOnly 利用に保守 lock・shared 登録は不要であり、外部保守を排除することも前提としない。並行変更中に読み取りが失敗することは許容し、DB の安全性は LanceDB の性質を信頼する。readOnly worker は DB を作成・修復せず、未存在・通常ディレクトリでない index は開かない。停止や cleanup の失敗は報告するが、readOnly child の停止未確認を理由に writer と同じ保護を維持したり、maintenance を阻止したりしない。停止未確認から子の生存を推測せず、自動 SIGKILL しない。
 
-標準配置の `.search-docs-maintenance` は、書込み可能な通常 worker、初期化、破壊的保守を調停する。cache が空なら shared 登録前に排他を取り、marker 下で初期化する。既存 cache は書込み可能 worker を開く前に shared 登録し、DB 構造を非変更で確認する。切替中に完成した既存候補は read-only worker でも診断するが、診断自体に登録は不要。初期化中の DB、identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。
+標準配置の `.search-docs-maintenance` は例外の初期化・破壊的保守同士を調停する。通常 worker の接続・write / claim は shared 登録や外部 gate を使わない。cache が空なら排他下で再確認し、marker 下で初期化する。既存 cache は初期化を抑止した worker で DB 構造を非変更確認し、その worker を通常 write に再利用する。`readOnly` は全 mutation API の認可境界ではない。identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。[確定基準](https://github.com/otolab/search-docs/issues/198#issuecomment-7365451599) を参照。
 
 | 状態 | 取得・作成する処理 | 保護するもの | 残った場合 |
 |------|--------------------|--------------|------------|
-| `gate` | shared 登録または exclusive 取得の短時間取得 | `users` 登録と `exclusive` 取得の競合を防ぐ | 自動解除せず、通常利用と保守を拒否する |
-| `users/<UUID>` | 書込み可能な通常 worker の接続時に登録 | 変更可能な worker と bootstrap / 破壊的保守の競合を制御する | `exclusive` は登録が残る間 busy を返す。readOnly は登録しない |
-| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 初期化・破壊的変更と通常 write / 別の初期化を制御する | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
+| `gate` | 例外保守 metadata の短時間取得 | 例外同士の操作を調停する | 自動解除しない |
+| `users/<UUID>` | 旧版や旧 API の登録 | 通常接続には不要 | 新しい `exclusive` は busy 判定に使わず、自動削除しない。旧版との相互排除は保証しない |
+| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 例外の処理同士を排他する。通常 write は存在を入口で確認して拒否する（原子的な fencing ではない） | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
 | `incomplete` | 初期化・変更より前に fsync して作成 | 中断状態の DB を通常 writer・初期化へ渡さない | write を拒否する `UNSTABLE` ラッチ。状態確認なしに削除しない |
 
-新規 bootstrap は `users` が空のときだけ `exclusive` を取得する。書込み可能 worker の登録があれば busy を返す。並列 bootstrap は先行処理の完了を最大30秒待ち、排他解除後に DB を読み直す。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。
+新規 bootstrap は `users` に依存せず `exclusive` を取得する。通常接続は初期化途中の非空 index を診断する前にも、観測した先行例外処理の完了を最大30秒待ち、排他解除後に DB を非変更で診断する。この待機は marker の読み取りであり shared lock や gate を取得しない。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。確認と後続診断は原子的ではなく、確認直後に別の処理が始まる競合を fence しない。readOnly 診断はこの待機を行わない。
 
-管理領域と `gate` / `users` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。bootstrap は書込み可能 worker で初期化後に schema / identity を非変更検査し、worker の停止確認後に marker を削除する。その後 shared 登録し、現在の endpoint と DB を再照合する。recreate は section の読み戻しと元文書の再確認に加え、書込み可能 worker で schema / identity を非変更検査し、停止確認してから完了する。これらは別の read-only worker による再 open ではない。CLI / MCP の purge は index 内容を削除後、空 DB を再初期化する際の schema / identity 検査を実行して worker を停止する。recreate と同じ section / source 再確認は行わない。汎用再構築 transaction の callback は必要な検査と worker 停止を完了してから戻る責任を持つ。完了前の検査失敗では marker を保持し、変更可能な worker の停止未確認では排他も保持する。readOnly 診断 child の停止未確認だけを理由には排他を保持しない。shared 後の endpoint 再照合失敗では接続を拒否するが、完了済み DB に marker を再作成しない。同期結果が不明なら marker または lock を残す側に倒す。
+管理領域と `gate` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。bootstrap は書込み可能 worker で初期化後に schema / identity を非変更検査し、worker の停止確認後に marker を削除する。その後、無登録で現在の endpoint と DB を再照合する。recreate は section の読み戻しと元文書の再確認に加え、書込み可能 worker で schema / identity を非変更検査し、停止確認してから完了する。これらは別の read-only worker による再 open ではない。CLI / MCP の purge は index 内容を削除後、空 DB を再初期化する際の schema / identity 検査を実行して worker を停止する。recreate と同じ section / source 再確認は行わない。汎用再構築 transaction の callback は必要な検査と worker 停止を完了してから戻る責任を持つ。完了前の検査失敗では marker を保持し、変更可能な worker の停止未確認では排他も保持する。readOnly 診断 child の停止未確認だけを理由には排他を保持しない。初期化後の endpoint 再照合失敗では接続を拒否するが、完了済み DB に marker を再作成しない。同期結果が不明なら marker または lock を残す側に倒す。
 
-OpenAI 互換の shared 後の identity は現在の URL・モデル設定に由来し、URL 背後のモデル実体の不変性や endpoint の可用性を保証しない。準備済み snapshot を再利用し、実際の write / 検索時に endpoint が失敗すればその処理の失敗として扱う。builtin / Ollama では最終 identity 照合に必要な通信を行う。
+OpenAI 互換の初期化後の identity は現在の URL・モデル設定に由来し、URL 背後のモデル実体の不変性や endpoint の可用性を保証しない。準備済み snapshot を再利用し、実際の write / 検索時に endpoint が失敗すればその処理の失敗として扱う。builtin / Ollama では最終 identity 照合に必要な通信を行う。
 
-通常 write が `UNSTABLE` に拒否された writer は監視・索引処理を止める。処理中の IndexRequest は `failed` にせず `processing` のまま残し、安定後に再選出された writer が `pending` に戻して再処理する。周期 optimize / pruning は通常 write の一部で、独立した `UNSTABLE` 遷移は行わない。
+通常 DB write / claim と watcher の文書保存入口は `exclusive` / `incomplete` を読み取り、拒否された writer は監視・索引処理を止める。確認は非原子的で、文書と index 間の整合や未作成 request の再送を保証しない。処理中の IndexRequest は `failed` にせず `processing` のまま残し、安定後に再選出された writer が `pending` に戻して再処理する。周期 optimize / pruning は通常 write の一部で、独立した `UNSTABLE` 遷移は行わない。
 
 `bootstrap` や永続 `write-admission` lock のような別状態は作らない。`exclusive` と `incomplete` が担う排他・停止後の安全ラッチと重なり、強制終了時に追加の残存物と復旧手順を増やすためである。旧版の `admission` ディレクトリは現行版では参照しない。
 

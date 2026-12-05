@@ -24,7 +24,7 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
   if (options.confirm && (!options.backup || !options.isolated)) throw new Error('バックアップと全アクセス停止・専用領域の確認が必要です');
   const { config, projectRoot } = await ConfigLoader.resolve({ cwd: process.cwd(), configPath: options.config });
   if (!config) throw new Error('設定が見つかりません');
-  const lock = await strictMaintenanceLock({ projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath, files: config.files });
+  const lock = await strictMaintenanceLock({ projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath });
   const layout = await validateRebuildLayout({ projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath });
   const lease = await lock.acquireExclusive({ requireComplete: true });
   let retainLock = false;
@@ -39,8 +39,8 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
     const target = path.join(checked.indexPath, `${table}.lance`);
     const targetStat = await lstat(target);
     if (!targetStat.isDirectory() || targetStat.isSymbolicLink()) throw new Error('対象テーブルが通常のディレクトリではありません');
-    await diagnoseStrictConfig(config, { skipTable: table, maintenanceLease: lease });
-    const diagnostic = new DBEngine({ dbPath: checked.indexPath, readOnly: true, maintenanceLease: lease });
+    await diagnoseStrictConfig(config, { skipTable: table });
+    const diagnostic = new DBEngine({ dbPath: checked.indexPath, readOnly: true, maintenancePath: lock.managementPath });
     let selectedError = '';
     let diagnosticFailure: unknown;
     let diagnosticFailed = false;
@@ -96,7 +96,7 @@ export async function executeForceRepair(options: ForceRepairOptions): Promise<v
         throw error;
       }
       if (writableFailed) throw writableFailure;
-      await diagnoseStrictConfig(config, { maintenanceLease: lease });
+      await diagnoseStrictConfig(config);
       await lease.complete();
       incomplete = false;
       console.log(`${table} を再作成し、通常診断に合格しました。必要に応じて再インデックスしてください。`);

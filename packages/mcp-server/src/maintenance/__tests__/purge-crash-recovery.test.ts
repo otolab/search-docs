@@ -39,19 +39,19 @@ await exclusivePurge({ confirmed: true, validate: async () => ({ indexPath, docu
       child.kill('SIGKILL');
       await exited;
       const lock = new MaintenanceLock(managementPath);
-      await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+      await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
       await access(path.join(managementPath, 'incomplete'));
       // 実運用では全利用者・子プロセスの停止と対象の同一性を先に確認する。
       await rmdir(path.join(managementPath, 'exclusive'));
-      await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+      await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
       const retry = await lock.acquireExclusive();
       await retry.markIncomplete();
       await rm(path.join(indexPath, 'partial'));
       await writeFile(path.join(indexPath, 'recovered'), 'replacement index');
       await retry.complete();
       await retry.release();
-      const release = await lock.acquireShared();
-      await release();
+      const lease = await lock.acquireExclusive({ requireComplete: true });
+      await lease.release();
       expect(await readFile(path.join(documentsPath, 'source'), 'utf8')).toBe('original');
       expect(await readFile(path.join(indexPath, 'recovered'), 'utf8')).toBe('replacement index');
     } finally {

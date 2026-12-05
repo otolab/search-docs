@@ -44,7 +44,7 @@ describe('強制修復の二段階確認', () => {
     await executeForceRepair({ table: 'sections', confirm: token, backup: true, isolated: true });
     expect(mocks.mark.mock.invocationCallOrder[0]).toBeLessThan(mocks.recreate.mock.invocationCallOrder[0]);
     expect(mocks.recreate.mock.invocationCallOrder[0]).toBeLessThan(mocks.complete.mock.invocationCallOrder[0]);
-    expect(mocks.diagnose).toHaveBeenLastCalledWith(expect.any(Object), { maintenanceLease: expect.any(Object) });
+    expect(mocks.diagnose).toHaveBeenLastCalledWith(expect.any(Object));
     expect(mocks.diagnose.mock.invocationCallOrder.at(-1)).toBeLessThan(mocks.complete.mock.invocationCallOrder[0]);
   });
   it('明示確認が足りない、または対象変更後の失敗では完了しない', async () => {

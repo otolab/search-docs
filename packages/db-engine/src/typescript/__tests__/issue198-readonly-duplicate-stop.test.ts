@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -29,50 +27,14 @@ async function cleanup(child: ChildProcess | undefined) {
 }
 
 describe.skipIf(process.platform === 'win32')('duplicate diagnostic stop boundary', () => {
-  it('a parent exits naturally after reporting an unconfirmed readOnly child without SIGKILL', async () => {
-    const moduleUrl = pathToFileURL(path.resolve('dist/index.js')).href;
-    const script = `
-      import { DBEngine } from ${JSON.stringify(moduleUrl)};
-      import { spawn } from 'node:child_process';
-      const engine = new DBEngine({ dbPath: '/unused' });
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      engine.diagnosticGroups.add(child);
-      const realKill = process.kill.bind(process);
-      const signals = [];
-      process.kill = (pid, signal) => {
-        if (pid === -child.pid) { signals.push(signal); if (signal === 'SIGTERM') throw Object.assign(new Error('stop denied'), { code: 'EPERM' }); }
-        return realKill(pid, signal);
-      };
-      try { await engine.disconnect(); } catch (error) { console.log(JSON.stringify({ pid: child.pid, error: error.message, signals })); }
-    `;
-    const parent = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const exited = once(parent, 'exit');
-    let childPid = 0;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const [chunk] = await once(parent.stdout!, 'data');
-      const report = JSON.parse(String(chunk)) as { pid: number; error: string; signals: string[] };
-      childPid = report.pid;
-      expect(report.error).toContain('stop denied');
-      expect(report.signals).toContain('SIGTERM');
-      expect(report.signals).not.toContain('SIGKILL');
-      const [code] = await Promise.race([exited, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('parent did not exit')), 5000); })]);
-      expect(code).toBe(0);
-      expect(() => process.kill(childPid, 0)).not.toThrow();
-    } finally {
-      if (timeout) clearTimeout(timeout);
-      if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
-      if (childPid) { try { process.kill(-childPid, 'SIGKILL'); } catch { /* test-owned child */ } }
-    }
-  }, 10000);
 
-  it('output limit attempts normal stop, reports both failures, never SIGKILLs or retains writable registration', async () => {
+  it('output limit attempts normal stop, reports both failures, and never SIGKILLs', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'duplicate-stop-'));
     await mkdir(path.join(root, 'index'));
     const lock = new MaintenanceLock(path.join(root, 'control'));
     const engine = new DBEngine({ dbPath: path.join(root, 'index'), maintenanceLock: lock });
-    const internal = engine as unknown as { storageRegistrationRelease: () => Promise<void> };
-    internal.storageRegistrationRelease = await lock.acquireShared();
+    await mkdir(path.join(root, 'control', 'users', 'legacy'), { recursive: true });
+    const legacyUsers = await readdir(path.join(root, 'control', 'users'));
     const originalKill = process.kill.bind(process);
     const signals: unknown[] = [];
     const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
@@ -95,7 +57,7 @@ describe.skipIf(process.platform === 'win32')('duplicate diagnostic stop boundar
       expect(signals).not.toContain('SIGKILL');
       expect(state.child?.stdout?.destroyed).toBe(true);
       expect(state.child?.stderr?.destroyed).toBe(true);
-      expect(await readdir(path.join(root, 'control', 'users'))).toEqual([]);
+      expect(await readdir(path.join(root, 'control', 'users'))).toEqual(legacyUsers);
       const lease = await lock.acquireExclusive(); await lease.release();
     } finally {
       kill.mockRestore();

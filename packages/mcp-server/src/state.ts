@@ -7,7 +7,7 @@ import { mkdir } from 'node:fs/promises';
 import { ConfigLoader, type ConfigDeprecation } from '@search-docs/config';
 import type { SearchDocsConfig, SearchDocsService } from '@search-docs/types';
 import { FileStorage } from '@search-docs/storage';
-import { DBEngine, strictMaintenanceLock, isOnlyReadOnlyProcessStop } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock } from '@search-docs/db-engine';
 import { SearchDocsServer, WatcherProcess, EmbeddingServerProcess, prepareEmbeddingOptions, diagnoseStrictConfig, StrictSafetyError } from '@search-docs/server';
 
 /**
@@ -41,7 +41,6 @@ export interface ServiceInstances {
   watcherProcess: WatcherProcess;
   dbEngine: DBEngine;
   embeddingServer: EmbeddingServerProcess;
-  releaseStorageRegistration?: (() => Promise<void>) | null;
 }
 
 /**
@@ -102,15 +101,13 @@ export async function createService(
   version: string
 ): Promise<ServiceInstances> {
   let maintenanceLock: Awaited<ReturnType<typeof strictMaintenanceLock>>;
-  let releaseStorageRegistration: (() => Promise<void>) | undefined;
   try {
     maintenanceLock = await strictMaintenanceLock({
-      projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath, files: config.files,
+      projectRoot, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath,
     });
   } catch (error) {
     throw new StrictSafetyError(`保存先の安全性を確認できません: ${String(error)}`);
   }
-  // DB または文書を使い始める前の失敗なら登録を安全に解放できる。
   let storageStarted = false;
   let service: SearchDocsServer | undefined;
   let watcherProcess: WatcherProcess | undefined;
@@ -128,12 +125,8 @@ export async function createService(
   });
   try {
     await diagnoseStrictConfig(config, { skipDatabase: true });
-    // モデル準備待ちで shared を長時間保持しない。標準の model/runtime cache は保存先と別。
     const embeddingUrl = await embeddingServer.start();
-    releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
-    await releaseStorageRegistration();
-    releaseStorageRegistration = undefined;
 
     // 2. FileStorage初期化
     const storage = new FileStorage({
@@ -156,7 +149,6 @@ export async function createService(
     });
     startupEngine = dbEngine;
     await dbEngine.connect();
-    releaseStorageRegistration = () => dbEngine.releaseStorageRegistration();
     await diagnoseStrictConfig(config);
     checkingSafety = false;
 
@@ -173,7 +165,6 @@ export async function createService(
         watcherProcess: watcherProcess!,
         dbEngine,
         embeddingServer,
-        releaseStorageRegistration,
       }).catch(stopError => console.error('停止に失敗しました:', stopError));
     });
     service.setWatcherProcess(watcherProcess);
@@ -183,32 +174,24 @@ export async function createService(
     service.start();
     watcherProcess.start();
 
-    return { service, watcherProcess, dbEngine, embeddingServer, releaseStorageRegistration };
+    return { service, watcherProcess, dbEngine, embeddingServer };
   } catch (error) {
     let failure: unknown = error;
-    let stopped = !storageStarted;
     if (!storageStarted && startupEngine) {
       try { await startupEngine.disconnect(); } catch (stopError) {
-        stopped = isOnlyReadOnlyProcessStop(stopError);
         failure = new AggregateError([failure, stopError], `起動と DB cleanup に失敗しました: ${String(failure)}; ${String(stopError)}`);
       }
     }
     if (storageStarted) {
-      stopped = true;
       for (const stop of [() => watcherProcess?.stop(), () => service?.stop()]) {
         try { await stop(); }
         catch (stopError) {
-          if (!isOnlyReadOnlyProcessStop(stopError)) stopped = false;
           console.error('Failed to stop service after startup failure:', stopError);
           failure = new AggregateError([failure, stopError], `起動とサービス cleanup に失敗しました: ${String(failure)}; ${String(stopError)}`);
         }
       }
     }
     embeddingServer.shutdown();
-    if (stopped) {
-      try { await releaseStorageRegistration?.(); }
-      catch (releaseError) { failure = new AggregateError([failure, releaseError], `起動と登録 cleanup に失敗しました: ${String(failure)}; ${String(releaseError)}`); }
-    }
     if (checkingSafety) throw new StrictSafetyError(`診断に失敗しました: ${String(failure)}。保存先を確認し、DB を読み取れない場合は CLI の maintenance force-repair のプレビューを確認してください。`, { cause: failure });
     throw failure;
   }
@@ -220,17 +203,10 @@ export async function createService(
  * @param instances - サービスインスタンス群
  */
 export async function stopService(instances: ServiceInstances): Promise<void> {
-  let safeToRelease = true;
   const errors: unknown[] = [];
   for (const stop of [() => instances.watcherProcess.stop(), () => instances.service.stop(), () => instances.dbEngine.disconnect()]) {
     try { await stop(); }
-    catch (error) {
-      errors.push(error);
-      if (!isOnlyReadOnlyProcessStop(error)) safeToRelease = false;
-    }
-  }
-  if (safeToRelease) {
-    try { await instances.releaseStorageRegistration?.(); } catch (error) { errors.push(error); }
+    catch (error) { errors.push(error); }
   }
   try { instances.embeddingServer.shutdown(); } catch (error) { errors.push(error); }
   if (errors.length === 1) throw errors[0];

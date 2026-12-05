@@ -627,7 +627,24 @@ export class WatcherProcess {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  // ---- 以下、既存の書き込み系メソッド（変更なし） ----
+  // ---- 以下、既存の書き込み系メソッド ----
+
+  /** 非原子的な入口確認。DB write 時にも既存の確認を行う。 */
+  private async checkDocumentWriteAdmission(): Promise<void> {
+    let open: boolean;
+    try {
+      open = await this.dbEngine.isWriteAdmissionOpen?.() ?? true;
+    } catch (error) {
+      this.onWriteAdmissionClosed(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+    if (!open) {
+      const error = new Error('DB が不安定状態または保守中のため書き込みを拒否しました');
+      error.name = 'WriteAdmissionClosedError';
+      this.onWriteAdmissionClosed(error);
+      throw error;
+    }
+  }
 
   private async handleFileChange(event: FileChangeEvent): Promise<void> {
     const generation = this.ownershipGeneration;
@@ -668,6 +685,8 @@ export class WatcherProcess {
           },
         };
 
+        await this.checkDocumentWriteAdmission();
+        if (generation !== this.ownershipGeneration) return;
         await this.storage.save(event.path, document);
         if (generation !== this.ownershipGeneration) return;
         await this.dbEngine.createIndexRequest({
@@ -725,6 +744,8 @@ export class WatcherProcess {
       },
     };
 
+    await this.checkDocumentWriteAdmission();
+    if (generation !== this.ownershipGeneration) return { success: false, sectionsCreated: 0 };
     await this.storage.save(filePath, document);
     if (generation !== this.ownershipGeneration) return { success: false, sectionsCreated: 0 };
     await this.dbEngine.createIndexRequest({

@@ -153,7 +153,8 @@ describe.skipIf(process.platform === 'win32')('workerless provider handoff', () 
       release();
       await pending;
       expect(marker).toHaveBeenCalledOnce();
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      const afterConnect = await lock.acquireExclusive();
+      await afterConnect.release();
     } finally {
       release();
       await pending?.catch(() => {});
@@ -215,7 +216,7 @@ describe.skipIf(process.platform === 'win32')('workerless provider handoff', () 
     }
   }, 45000);
 
-  it('rechecks endpoint identity after bootstrap under shared and rejects a changed model', async () => {
+  it('rechecks endpoint identity after bootstrap and rejects a changed model', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'prepare-final-identity-'));
     let calls = 0;
     let changed = true;
@@ -241,7 +242,7 @@ describe.skipIf(process.platform === 'win32')('workerless provider handoff', () 
     }
   }, 45000);
 
-  it('endpoint failure during shared recheck rejects without marking a completed DB incomplete', async () => {
+  it('endpoint failure during normal recheck rejects without marking a completed DB incomplete', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'prepare-postmarker-'));
     let calls = 0;
     const server = createServer((_req, response) => {
@@ -255,7 +256,7 @@ describe.skipIf(process.platform === 'win32')('workerless provider handoff', () 
     try {
       await expect(engine.connect()).rejects.toThrow(/503/);
       await expect(access(path.join(root, 'control', 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
-      const shared = await new MaintenanceLock(path.join(root, 'control')).acquireShared(); await shared();
+      const lease = await new MaintenanceLock(path.join(root, 'control')).acquireExclusive(); await lease.release();
     } finally {
       await engine.disconnect();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

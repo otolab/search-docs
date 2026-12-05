@@ -2,7 +2,7 @@
 
 この文書は、同じ保存先を複数の search-docs サーバが使うときの**考え方**、**`UNSTABLE` 状態**、**機能ごとの扱い**を1か所にまとめたものです。各状態の詳細と状態遷移は [state-model.md](./state-model.md)、利用者向けの復旧手順は [user-guide.md](./user-guide.md) を参照してください。
 
-> この文書は #198（PR #200）の時点の実装に合わせて書いています。「考え方」の節は設計の意図、「機能一覧」の節は現在の実装です。両者がずれている箇所は最後の節にまとめています。
+> この文書は #198（PR #200）の設計と実装をまとめます。通常操作と例外保守の責任分界は [確定基準](https://github.com/otolab/search-docs/issues/198#issuecomment-7365451599)、文書保存入口の扱いは [判断記録](https://github.com/otolab/search-docs/issues/198#issuecomment-7366141721) を参照してください。
 
 ## 1. 複数起動の考え方
 
@@ -39,7 +39,8 @@ search-docs のサーバ（MCP サーバ、`search-docs server start` の HTTP �
 
 通常の write については、次の割り切りをしています。
 
-- LanceDB が持つ性質（commit の原子性、同時書き込みの扱いなど）は全面的に信頼し、検証しません。
+- DB の通常 write や claim の安全性は LanceDB の commit に委ね、外部 shared lock や gate で直列化しません。選挙は重複作業の抑制であり fencing ではありません。
+- この前提は LanceDB 外の FileStorage に拡張しません。文書保存前にも marker を読む入口確認を行いますが、確認後に marker が現れる競合や文書・索引間の原子的整合は保証しません。
 - writer が一時的に重なった場合（旧 writer が fence されないため）に起きる問題は、処理ごとの冪等性の問題として別に扱います（#199）。
 
 ### 1.5 例外の処理
@@ -65,8 +66,8 @@ search-docs のサーバ（MCP サーバ、`search-docs server start` の HTTP �
 | 状態 | 判定 | 通常の利用 | 書き込み |
 |---|---|---|---|
 | 通常 | `exclusive` も `incomplete` も無い | できる | singleton writer だけができる |
-| 保守中 | `exclusive` がある | 新しい利用者は登録できない（有限時間待つ） | 例外の処理の owner 以外は拒否する |
-| `UNSTABLE` | `incomplete` がある | できない。明示的な復旧が必要 | 例外の処理の owner 以外は拒否する |
+| 保守中 | `exclusive` がある | 読取りは試行可能。並行変更で失敗し得る | 通常の write / claim は拒否する |
+| `UNSTABLE` | `incomplete` がある | 診断などの読取りは試行可能。writer は止め、明示的な復旧が必要 | 通常の write / claim は拒否する |
 | `UNKNOWN` | 中身があるのに `embedding_identity` が無い DB、必須 table / schema を確認できない DB | 通常 writer を開始しない。明示的な復旧を案内する | ― |
 
 `UNKNOWN` は保存先の印ではなく、起動時の診断の結果です。
@@ -74,7 +75,7 @@ search-docs のサーバ（MCP サーバ、`search-docs server start` の HTTP �
 ### 2.3 例外の処理の手順
 
 ```
-exclusive を取る（shared 登録が1つでもあれば busy）
+exclusive を取る（他の例外処理と排他。旧 users は busy 判定しない）
   → もう一度診断する（取る前と状態が変わっていないか）
   → incomplete を作り、ディレクトリと親を fsync する      ← ここから UNSTABLE
   → DB を変更する
@@ -91,14 +92,13 @@ exclusive を取る（shared 登録が1つでもあれば busy）
 
 ### 2.4 `UNSTABLE` のときの通常の write
 
-- 通常の write は、LanceDB を呼ぶ前に、保存先が「通常」かどうかを確認します。`exclusive` か `incomplete` があれば、書き込みを失敗させます（`WriteAdmissionClosedError`）。例外の処理の owner（同じプロセスの中で `markIncomplete()` したもの）だけが通ります。
+- 通常の DB write / claim と watcher の文書保存入口は、保存先が「通常」かどうかを読み取ります。`exclusive` か `incomplete` があれば拒否します（`WriteAdmissionClosedError`）。例外の処理の owner は自分の marker 下で DB を変更できます。確認と書込みは原子的ではありません。
 - 書き込みを拒否された writer は、次のように動きます。
   1. 監視と索引の作成を止め、sleeping に戻る
   2. 処理中だった作業（索引の作成など）は失敗として破棄する。IndexRequest は `failed` にせず `processing` のまま残す
-  3. heartbeat の writer claim を手放す
-  4. `UNSTABLE` の間は選挙に参加しない
-  5. 通常に戻ったら選挙に再参加する。選ばれた writer が `processing` を `pending` に戻し、queue から改めて処理する
-- 同じプロセスが writer を取り戻すことは前提にしません。中断した作業の続行や再送もしません。
+  3. `UNSTABLE` の間は選挙に参加しない。heartbeat 行が直ちに削除されるとは限らない
+  4. 通常に戻ったら自己 claim の放棄を試み、選挙に再参加する。選ばれた writer が `processing` を `pending` に戻し、既存 queue から改めて処理する
+- 同じプロセスが writer を取り戻すことは前提にしません。未作成 request の再送や FileStorage と index の原子的な整合は保証しません。recreate と通常保存の同時実行を避けるため、破壊操作の人による全停止確認は引き続き必要です。
 
 ### 2.5 対象にしないもの
 
@@ -107,21 +107,21 @@ exclusive を取る（shared 登録が1つでもあれば busy）
 
 ### 2.6 復旧
 
-製品には、自動の復旧機能も offline の復旧機能も作りません。`gate` / `exclusive` / `incomplete` / shared 登録が残ったときは、人が対象の保存先と、全プロセスと子プロセスの停止を確認してから、DB cache を手で削除し、`search-docs server start` などで作り直します。手順は [user-guide.md](./user-guide.md) を参照してください。
+製品には、自動の復旧機能も offline の復旧機能も作りません。`gate` / `exclusive` / `incomplete` が残ったときは、人が対象の保存先と、全プロセスと子プロセスの停止を確認してから、DB cache を手で削除し、`search-docs server start` などで作り直します。手順は [user-guide.md](./user-guide.md) を参照してください。
 
 ## 3. 保守ロックの構成
 
-`.search-docs-maintenance/` は、index と documents の親ディレクトリに置きます（標準の兄弟配置の場合だけ。Windows と非標準の配置は調停の対象外です）。
+標準の兄弟配置では `.search-docs-maintenance/` を index と documents の親に置きます。非標準 DB の既定管理パスは DB ごとの sibling です。破壊的 CLI 操作の配置制限と Windows 制限は別途 [user-guide.md](./user-guide.md) を参照してください。
 
 | パス | 役割 | 取る処理 |
 |---|---|---|
-| `gate` | 下の3つを変更する間だけ取る短い排他 | 登録、解除、`exclusive` の取得 |
-| `users/<UUID>` | shared 登録。「書き込み可能な worker で DB を使っている」ことを表す。`identity`（プロジェクトと保存先と files 設定）を持つ | 書き込み可能な DB 接続をするサーバ、一部の保守コマンド |
-| `exclusive` | 例外の処理の排他。shared 登録が1つでもあると取れない | bootstrap、purge、recreate、force-repair |
+| `gate` | 保守 metadata の操作を調停する短い排他 | 例外の `exclusive` の取得 |
+| `users/<UUID>` | 旧版や旧 API の shared 登録 | 通常サーバは作らず、例外排他の busy 判定にも使わない |
+| `exclusive` | 例外の処理同士の排他 | bootstrap、purge、recreate、force-repair |
 | `incomplete` | `UNSTABLE` マーカー | `exclusive` を持つ例外の処理 |
 
-- 異なる `identity` の shared 登録は同時に存在できません（同じ保存先を別の設定で使うことを防ぎます）。
-- 読むだけの利用（検索、診断）には、shared 登録は要りません。読み取り中に並行の変更で失敗することは許容します。
+- 旧 `users` は自動削除しません。新旧版の相互排除を保証せず、旧版・他ホストを含む全停止確認は人が行います。
+- 読むだけの利用（検索、診断）には shared 登録、管理領域の作成、保守待ちは要りません。読み取り中に並行の変更で失敗することは許容します。
 
 ## 4. 機能一覧
 
@@ -129,10 +129,10 @@ exclusive を取る（shared 登録が1つでもあれば busy）
 
 | 機能 | 入口 | 保守ロック | 書き込み | 状態 |
 |---|---|---|---|---|
-| MCP サーバの起動 | `packages/mcp-server/src/state.ts` `createService` | 起動時の診断（DB は見ない）→ shared 登録 → DB 接続。空の DB なら shared の前に `exclusive` を取り bootstrap | writer に昇格した場合だけ | 通常のみ。`incomplete` があれば起動を拒否する |
+| MCP サーバの起動 | `packages/mcp-server/src/state.ts` `createService` | 設定の事前診断（DB は見ない）→ 無登録の DB 接続。先行例外処理の観測時は有限待機し、空 DB は例外 bootstrap | 通常 write は writer 昇格後 | 読取りは試行可能、write / claim は marker 中拒否 |
 | HTTP サーバの起動 | `search-docs server start`（`packages/server/src/bin/server.ts`） | MCP と同じ | 同上 | 同上 |
-| bootstrap（空の DB の初期化） | `DBEngine.connect()` / `initModel()` | `exclusive` → `incomplete` → 初期化 → 検証 → 解除 → shared 登録 → 再診断 | 例外の処理 | `UNSTABLE` を経由する |
-| writer の選挙と昇格 | `WatcherProcess` | shared 登録の下 | 通常の write | `UNSTABLE` のときは参加しない |
+| bootstrap（空の DB の初期化） | `DBEngine.connect()` / `initModel()` | `exclusive` → 再確認 → `incomplete` → 初期化・検証 → worker 停止 → complete・解除 → 無登録の再診断 | 例外の処理 | `UNSTABLE` を経由する |
+| writer の選挙と昇格 | `WatcherProcess` | 通常 shared 不要 | 通常の write | `UNSTABLE` のときは参加しない |
 | 検索、文書・アウトラインの取得、状態の確認 | MCP `search` / `get_document` / `get_outline` / `index_status` / `get_system_status`、CLI `search` / `index status` / `server status` | 不要 | なし | 通常 |
 | 重複の診断 | MCP `diagnose_duplicates` | 不要（別プロセスで読む） | なし | 通常 |
 
@@ -140,11 +140,11 @@ exclusive を取る（shared 登録が1つでもあれば busy）
 
 | 機能 | 入口 | 保守ロック | 書き込み | 状態 |
 |---|---|---|---|---|
-| 索引の再作成要求 | CLI `index rebuild`（サーバに要求） | サーバの shared 登録の下 | 通常の write（writer が queue から処理） | 通常 |
-| index の削除 | CLI `index purge --confirm-isolated`、MCP `index_purge` | `exclusive` → `incomplete` → 削除 → 空の DB を初期化して検証 → 解除。MCP は自分のサービスを止めて shared 登録を外してから取る | 例外の処理 | `UNSTABLE` を経由する |
+| 索引の再作成要求 | CLI `index rebuild`（サーバに要求） | 通常 shared 不要 | 通常の write（writer が queue から処理） | 通常 |
+| index の削除 | CLI `index purge --confirm-isolated`、MCP `index_purge` | `exclusive` → `incomplete` → 削除 → 空の DB を初期化して検証・worker 停止 → 解除。MCP は自分のサービスを止めてから取る | 例外の処理 | `UNSTABLE` を経由する |
 | index の作り直し | CLI `index recreate --confirm-isolated` | `exclusive` → `incomplete` → 削除 → 文書から作り直して検証 → 解除 | 例外の処理 | `UNSTABLE` を経由する |
 | table の作り直し | CLI `maintenance force-repair --table <name> --confirm <値> --backup --isolated` | `exclusive`（`incomplete` が残っていれば拒否）→ 読み取り専用で診断 → `incomplete` → table を drop して作り直す → 解除 | 例外の処理 | `UNSTABLE` を経由する |
-| table の診断 | CLI `maintenance repair`、MCP `maintenance_repair` | shared 登録（4章のずれを参照） | なし（`repair_tables` は読み取りだけ） | 通常 |
+| table の診断 | CLI `maintenance repair`、MCP `maintenance_repair` | 登録なし | なし（`repair_tables` は読み取りだけ） | 並行変更による読取り失敗を許容 |
 
 ### 4.3 その他
 
@@ -159,14 +159,7 @@ exclusive を取る（shared 登録が1つでもあれば busy）
 
 レビューで確認したい点です。
 
-1. **`maintenance repair` にやることが無い**
-   - 経緯：PR #169（Issue #160）で、通常の repair は「読めない table を削除しない」ことになりました。table の作り直しは force-repair に移っています。そのため、`repair_tables` は table が読めるかを確かめるだけになっています。
-   - それにもかかわらず、CLI と MCP の repair は shared 登録を取り、書き込み可能な DBEngine を使っています。CLI では DBEngine にロックを渡していないので、DBEngine が自分でもう1つ shared 登録を作ります（`identity` なし）。repair の実行中に別のサーバが起動すると、`identity` を読めずに起動を拒否されます。
-   - 読むだけなら、shared 登録の無い読み取り専用の接続で足ります。
-   - 名前、出力（今は通らない「修復しました」の分岐が残っている）、「repair でできることを探す」ことは別の作業として扱います。
-2. **「起動直後は読むだけ」と実装の違い**
-   - 考え方では、起動したサーバは昇格するまで読むだけです。
-   - 実装では、サーバは起動時から書き込み可能な DB 接続を開き、shared 登録を持ちます（実際の書き込みは昇格後だけ）。そのため、サーバが1つでも動いている間は、`exclusive` を使う例外の処理はすべて busy になります。
-   - その結果、`UNSTABLE` による書き込みの拒否は、保守ロックに参加しないプロセス（非標準の配置、Windows、旧版）に対する防御として働きます。
-3. **既存の DB での scalar index の作成**：例外の処理として扱うか、通常の write（writer の選出後に再試行）として扱うかが決まっていません。
-4. **起動時の read-only preflight**：#198 では「read-only の事前診断 → shared 登録 → 再診断」の順にするとしています。実装の事前診断は `skipDatabase: true` で、DB を見ていません。
+1. **repair**：`repair_tables` は読取り診断であり、table を再作成しません。名前や出力の改善は別作業です。force-repair の問題は #203 を参照してください。
+2. **readOnly の範囲**：通常 worker の `--read-only` は起動時の作成・初期化抑止であり、全 mutation API の認可境界ではありません。既存 DB の非変更 preflight 後、同じ worker を通常 write に利用します。
+3. **既存 DB の scalar index**：preflight は存在を検査・自動作成しません。既存 DB での新しい作成入口は追加していません。
+4. **起動時の診断**：`skipDatabase: true` の設定事前診断は DB を見ません。DB 接続時に schema / identity の非変更 preflight を行います。部分 DB・UNKNOWN は自動補完しません。

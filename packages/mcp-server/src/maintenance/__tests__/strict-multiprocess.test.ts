@@ -21,7 +21,7 @@ function service(config: unknown): {
 } {
   const child = fork(path.resolve('test-fixtures/strict-service-process.mjs'), [JSON.stringify(config)], {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-    env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache' },
+    env: { ...process.env, UV_NO_SYNC: '1' },
   });
   let log = '';
   child.stderr?.on('data', chunk => { log = (log + String(chunk)).slice(-30000); });

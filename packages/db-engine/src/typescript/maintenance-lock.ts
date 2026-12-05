@@ -1,28 +1,17 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rmdir, lstat, open, realpath, readFile, writeFile, unlink, stat } from 'node:fs/promises';
+import { mkdir, rmdir, lstat, open, realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import type { FilesConfig } from '@search-docs/types';
 import { activateUnstableOwner, deactivateUnstableOwner } from './write-admission.js';
 
 const BOOTSTRAP_WAIT_MS = 30_000;
 
-export class StorageInUseError extends Error {
-  constructor() {
-    super('データを使用中のプロセスがあります。停止後に再試行してください');
-    this.name = 'StorageInUseError';
-  }
-}
-
 /** 同一の管理領域を参照するプロセスを調停する。残存ロックは自動削除しない。 */
 export class MaintenanceLock {
   private readonly gate: string;
-  private readonly users: string;
   private readonly exclusive: string;
   private readonly incomplete: string;
 
-  constructor(private readonly directory: string, private readonly identity?: string) {
+  constructor(private readonly directory: string) {
     this.gate = path.join(directory, 'gate');
-    this.users = path.join(directory, 'users');
     this.exclusive = path.join(directory, 'exclusive');
     this.incomplete = path.join(directory, 'incomplete');
   }
@@ -35,9 +24,6 @@ export class MaintenanceLock {
     await ensureDirectory(this.directory);
     const stat = await lstat(this.directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('管理領域がディレクトリではないか、シンボリックリンクです');
-    await ensureDirectory(this.users);
-    const usersStat = await lstat(this.users);
-    if (!usersStat.isDirectory() || usersStat.isSymbolicLink()) throw new Error('利用登録領域が不正です');
   }
 
   private async exists(target: string): Promise<boolean> {
@@ -82,78 +68,8 @@ export class MaintenanceLock {
     }
   }
 
-  async acquireShared(): Promise<() => Promise<void>> {
-    return await this.acquireSharedUntil();
-  }
-
-  private async acquireSharedUntil(deadline?: number): Promise<() => Promise<void>> {
-    const registration = path.join(this.users, randomUUID());
-    const identityPath = path.join(registration, 'identity');
-    await this.withGate(async () => {
-      if (await this.exists(this.exclusive)) throw new Error('保守操作が実行中です');
-      if (await this.exists(this.incomplete)) throw new Error('前回の保守操作が未完了です。復旧が必要です');
-      if (this.identity) {
-        for (const user of await readdir(this.users)) {
-          let existing: string;
-          try { existing = await readFile(path.join(this.users, user, 'identity'), 'utf8'); }
-          catch { throw new Error('他の利用者の設定を確認できません。全プロセスを停止して確認してください'); }
-          if (existing !== this.identity) throw new Error('同じ保存先に異なるプロジェクト設定の利用者がいます');
-        }
-      }
-      await mkdir(registration, { mode: 0o700 });
-      await syncDirectory(this.users);
-      if (this.identity) {
-        try {
-          await writeFile(identityPath, this.identity, { flag: 'wx', mode: 0o600 });
-          await syncFile(identityPath);
-          await syncDirectory(registration);
-        } catch (error) {
-          await unlink(identityPath).catch(() => {});
-          await removeDurably(registration, this.users, '利用登録').catch(() => {});
-          throw error;
-        }
-      }
-    }, deadline);
-    let released = false;
-    let releasePromise: Promise<void> | undefined;
-    return async () => {
-      if (released) return;
-      if (!releasePromise) {
-        releasePromise = this.withGate(async () => {
-          if (released) return;
-          if (this.identity) await unlink(identityPath);
-          if (this.identity) await syncDirectory(registration);
-          await removeDurably(registration, this.users, '利用登録');
-          released = true;
-        }).catch(error => {
-          releasePromise = undefined;
-          throw error;
-        });
-      }
-      await releasePromise;
-    };
-  }
-
-  /** exclusive が解放されるまで有限時間待ってから shared 登録する。 */
-  async acquireSharedAfterExclusiveWait(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<() => Promise<void>> {
-    const deadline = Date.now() + timeoutMs;
-    while (true) {
-      if (Date.now() >= deadline) throw new Error('保守または初期化の完了を待てません。残存 lock の可能性があります');
-      await this.waitForExclusive(Math.max(1, deadline - Date.now()));
-      try {
-        return await this.acquireSharedUntil(deadline);
-      } catch (error) {
-        if (!String(error).includes('保守操作が実行中')) throw error;
-        if (Date.now() >= deadline) {
-          throw new Error('保守または初期化の完了を待てません。残存 lock の可能性があります');
-        }
-      }
-    }
-  }
-
   /**
-   * 起動初期化用の排他を取得する。既存利用者がいる場合は busy とし、
-   * 別の初期化が進行中の場合だけ有限時間待って再試行する。
+   * 他の例外処理が進行中の場合は有限時間待って再試行する。
    */
   async acquireBootstrapExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<ExclusiveMaintenance> {
     const deadline = Date.now() + timeoutMs;
@@ -167,18 +83,6 @@ export class MaintenanceLock {
     }
   }
 
-  /** 一時利用の登録が解放されるのを有限時間待つ。登録は自動削除しない。 */
-  async waitForUsersToExit(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<void> {
-    await this.initialize();
-    const deadline = Date.now() + timeoutMs;
-    while ((await readdir(this.users)).length > 0) {
-      if (Date.now() >= deadline) {
-        throw new Error('DB を使用中のプロセスが停止しません。残存 lock の可能性があります');
-      }
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  }
-
   /** 既存 bootstrap を横取りせず、排他が空いていれば取得する。 */
   async tryAcquireBootstrapExclusive(deadline = Date.now() + BOOTSTRAP_WAIT_MS): Promise<ExclusiveMaintenance | null> {
     return await this.withGate(async () => {
@@ -186,14 +90,13 @@ export class MaintenanceLock {
       if (await this.exists(this.incomplete)) {
         throw new Error('前回の初期化または保守が未完了です。DB cache の明示復旧が必要です');
       }
-      if ((await readdir(this.users)).length > 0) throw new StorageInUseError();
       await mkdir(this.exclusive, { mode: 0o700 });
       await syncDirectory(this.directory);
       return new ExclusiveMaintenance(this.directory, this.exclusive, this.incomplete);
     }, deadline);
   }
 
-  /** exclusive が解放されるまで有限時間待つ。marker は自動回収しない。 */
+  /** 初期化中の例外操作の完了を有限時間待つ。通常接続では lock を取得しない。 */
   async waitForExclusive(timeoutMs = BOOTSTRAP_WAIT_MS): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (await this.exists(this.exclusive)) {
@@ -201,7 +104,6 @@ export class MaintenanceLock {
         await assertDirectory(this.exclusive, '保守 lock');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        // 存在確認直後に解放された場合だけ再確認する。新しい lock は待機を続ける。
         if (!await this.exists(this.exclusive)) break;
       }
       if (Date.now() >= deadline) {
@@ -214,11 +116,10 @@ export class MaintenanceLock {
     }
   }
 
-  /** 未完了マーカーが残っていても、他の利用者がいなければ再試行できる。 */
+  /** 未完了マーカーが残っていても、他の例外処理がなければ再試行できる。 */
   async acquireExclusive(options: { requireComplete?: boolean } = {}): Promise<ExclusiveMaintenance> {
     await this.withGate(async () => {
       if (await this.exists(this.exclusive)) throw new Error('保守操作が実行中です');
-      if ((await readdir(this.users)).length > 0) throw new Error('データを使用中のプロセスがあります');
       if (options.requireComplete && await this.exists(this.incomplete)) throw new Error('前回の保守操作が未完了です。復旧が必要です');
       await mkdir(this.exclusive, { mode: 0o700 });
       await syncDirectory(this.directory);
@@ -232,7 +133,6 @@ export async function strictMaintenanceLock(options: {
   projectRoot: string;
   indexPath: string;
   documentsPath: string;
-  files: FilesConfig;
 }): Promise<MaintenanceLock> {
   const guidance = '全 search-docs プロセスを停止し、設定と保存先を確認してバックアップしてください。データを削除せず管理者に相談してください。';
   if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error(`この環境では保存先の調停を確認できません。${guidance}`);
@@ -244,7 +144,7 @@ export async function strictMaintenanceLock(options: {
   }
   const parent = path.dirname(index);
   let parentDevice: number | undefined;
-  // 未作成の標準ディレクトリは管理登録が作成する。存在する親の実体を検査する。
+  // 存在する親の実体を検査する。
   try {
     const parentStat = await lstat(parent);
     if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw new Error(`保存先の親が通常のディレクトリではありません。${guidance}`);
@@ -268,14 +168,7 @@ export async function strictMaintenanceLock(options: {
     // 未作成の親の直上は存在し、symlink の別名を解決できる場合だけ許可する。
     canonicalParent = path.join(await realpath(path.dirname(parent)), path.basename(parent));
   }
-  const files = {
-    sources: options.files.sources,
-    exclude: options.files.exclude,
-    respectGitignore: options.files.respectGitignore ?? options.files.ignoreGitignore ?? true,
-    maxFileSize: options.files.maxFileSize,
-  };
-  const identity = JSON.stringify({ root, index: path.join(canonicalParent, 'index'), documents: path.join(canonicalParent, 'documents'), files });
-  return new MaintenanceLock(path.join(canonicalParent, '.search-docs-maintenance'), identity);
+  return new MaintenanceLock(path.join(canonicalParent, '.search-docs-maintenance'));
 }
 
 export class ExclusiveMaintenance {
@@ -291,15 +184,6 @@ export class ExclusiveMaintenance {
 
   get managementPath(): string {
     return this.directory;
-  }
-
-  /** 排他 lease を保持している間だけ、保守用 read-only 接続に渡せる。 */
-  async assertActiveFor(managementPath: string): Promise<void> {
-    if (this.released) throw new Error('保守 lock は解放済みです');
-    if (path.resolve(managementPath) !== path.resolve(this.directory)) {
-      throw new Error('保守 lease と管理 lock の保存先が一致しません');
-    }
-    await assertDirectory(this.exclusive, '保守 lock');
   }
 
   async markIncomplete(): Promise<void> {
@@ -360,11 +244,6 @@ async function syncDirectory(directory: string): Promise<void> {
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
-async function syncFile(file: string): Promise<void> {
-  const handle = await open(file, 'r');
-  try { await handle.sync(); } finally { await handle.close(); }
-}
-
 async function ensureDirectory(directory: string): Promise<void> {
   try {
     const existing = await stat(directory);
@@ -410,17 +289,4 @@ async function removeDurably(target: string, parent: string, label: string): Pro
     }
     throw error;
   }
-}
-
-/** 標準配置に限り共有登録する。非標準配置と Windows は調停対象外。 */
-export async function acquireStandardStorageRegistration(options: {
-  projectRoot: string;
-  indexPath: string;
-  documentsPath: string;
-}): Promise<(() => Promise<void>) | null> {
-  if (process.platform === 'win32') return null;
-  const index = path.resolve(options.projectRoot, options.indexPath);
-  const documents = path.resolve(options.projectRoot, options.documentsPath);
-  if (path.basename(index) !== 'index' || path.basename(documents) !== 'documents' || path.dirname(index) !== path.dirname(documents)) return null;
-  return new MaintenanceLock(path.join(path.dirname(index), '.search-docs-maintenance')).acquireShared();
 }

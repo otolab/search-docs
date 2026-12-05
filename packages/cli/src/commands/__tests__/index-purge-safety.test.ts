@@ -55,7 +55,7 @@ describe.skipIf(process.platform === 'win32')('CLI purge の失敗時保全', ()
     expect(await readFile(document, 'utf8')).toBe('keep');
     expect(mocks.disconnect).toHaveBeenCalled();
     expect(mocks.stop).toHaveBeenCalled();
-    await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+    await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
   });
   it('停止失敗時は未完了マーカーと排他を保持する', async () => {
     const { lock, document } = await fixture();
@@ -64,7 +64,6 @@ describe.skipIf(process.platform === 'win32')('CLI purge の失敗時保全', ()
     expect(process.exitCode).toBe(1);
     expect(await readFile(document, 'utf8')).toBe('keep');
     expect(mocks.stop).toHaveBeenCalled();
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
     await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
   });
 });

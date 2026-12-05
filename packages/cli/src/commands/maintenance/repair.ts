@@ -5,7 +5,7 @@
 
 import * as path from 'path';
 import { ConfigLoader } from '@search-docs/config';
-import { DBEngine, strictMaintenanceLock, hasUnconfirmedWritableProcessStop, type RepairTablesResponse } from '@search-docs/db-engine';
+import { DBEngine, type RepairTablesResponse } from '@search-docs/db-engine';
 import { diagnoseStrictConfig } from '@search-docs/server';
 
 export interface MaintenanceRepairOptions {
@@ -69,24 +69,15 @@ export async function executeMaintenanceRepair(
     console.log('テーブルの修復を開始します...');
     console.log('');
 
-    const lock = await strictMaintenanceLock({
-      projectRoot,
-      indexPath: config.storage.indexPath,
-      documentsPath: config.storage.documentsPath,
-      files: config.files,
-    });
-    const release = await lock.acquireShared();
-    let retainRegistration = false;
     const dbEngine = new DBEngine({
       dbPath,
-      readOnly: false,
+      readOnly: true,
     });
 
     try {
       try {
         await diagnoseStrictConfig(config);
       } catch (error) {
-        if (hasUnconfirmedWritableProcessStop(error)) retainRegistration = true;
         throw new Error(`修復前の診断に失敗しました: ${String(error)}。全プロセスを停止し、データをバックアップして、設定と保存先を確認してください。読めないテーブルが残っている場合は maintenance force-repair のプレビューを確認し、対象が欠損している場合などはバックアップからの復旧を検討してください。`, { cause: error });
       }
       await dbEngine.connect({ skipInitModel: true });
@@ -94,9 +85,6 @@ export async function executeMaintenanceRepair(
       formatRepairResult(result);
     } finally {
       await dbEngine.disconnect();
-      if (!retainRegistration) {
-        await release();
-      }
     }
   } catch (error) {
     console.error('Error:', (error as Error).message);

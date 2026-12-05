@@ -10,7 +10,7 @@ import { readFileSync } from 'fs';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'url';
 import { FileStorage } from '@search-docs/storage';
-import { DBEngine, strictMaintenanceLock, isOnlyReadOnlyProcessStop } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock } from '@search-docs/db-engine';
 import { ConfigLoader } from '@search-docs/config';
 import type { PidFileContent } from '@search-docs/types';
 import { SearchDocsServer, JsonRpcServer, WatcherProcess, EmbeddingServerProcess, diagnoseStrictConfig } from '../index.js';
@@ -31,7 +31,6 @@ export async function main(): Promise<void> {
   let cleanupPromise: Promise<void> | null = null;
   let shutdownRequested = false;
   let startupComplete = false;
-  let releaseStorageRegistration: (() => Promise<void>) | null = null;
   let startupEngine: DBEngine | undefined;
 
   const ensureStartupNotInterrupted = () => {
@@ -61,9 +60,6 @@ export async function main(): Promise<void> {
       else if (startupEngine) await attempt(() => startupEngine!.disconnect());
       if (embeddingServer) await attempt(() => embeddingServer!.stop());
 
-      if (errors.every(error => isOnlyReadOnlyProcessStop(error)) && releaseStorageRegistration) {
-        await attempt(() => releaseStorageRegistration!());
-      }
       if (errors.length > 0) {
         throw new AggregateError(errors, 'One or more server resources failed to stop cleanly');
       }
@@ -97,7 +93,6 @@ export async function main(): Promise<void> {
       projectRoot,
       indexPath: config.storage.indexPath,
       documentsPath: config.storage.documentsPath,
-      files: config.files,
     });
     await diagnoseStrictConfig(config, { skipDatabase: true });
     ensureStartupNotInterrupted();
@@ -157,12 +152,7 @@ export async function main(): Promise<void> {
     embeddingServer = localEmbeddingServer;
     const embeddingUrl = await localEmbeddingServer.start();
     ensureStartupNotInterrupted();
-    // モデル準備中は storage を使わず、文書領域の作成だけ shared で保護する。
-    releaseStorageRegistration = await maintenanceLock.acquireSharedAfterExclusiveWait();
-    ensureStartupNotInterrupted();
     await mkdir(path.resolve(projectRoot, config.storage.documentsPath), { recursive: true });
-    await releaseStorageRegistration();
-    releaseStorageRegistration = null;
     ensureStartupNotInterrupted();
 
     // 1. 既存PIDファイルチェック
@@ -240,7 +230,6 @@ export async function main(): Promise<void> {
     });
     startupEngine = dbEngine;
     await dbEngine.connect();
-    releaseStorageRegistration = () => dbEngine.releaseStorageRegistration();
     await diagnoseStrictConfig(config);
 
     // SearchDocsサーバ初期化

@@ -15,10 +15,10 @@ describe.skipIf(process.platform === 'win32')('未公開の CLI purge', () => {
     await mkdir(path.join(base, 'index'), { recursive: true });
     await writeFile(path.join(base, 'index', 'data'), 'keep');
     const lock = new MaintenanceLock(path.join(base, '.search-docs-maintenance'));
-    const remove = vi.fn(async () => { await expect(lock.acquireShared()).rejects.toThrow(/保守操作/); throw new Error('remove failed'); });
+    const remove = vi.fn(async () => { await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/); throw new Error('remove failed'); });
     const options = { projectRoot: root, indexPath: '.search-docs/index', documentsPath: '.search-docs/documents', confirmed: true, prepare: async () => {}, remove };
     await expect(runPurgeTransaction(options)).rejects.toThrow('remove failed');
-    await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+    await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
     await expect(runPurgeTransaction(options)).rejects.toThrow(/未完了/);
     expect(remove).toHaveBeenCalledOnce();
   });

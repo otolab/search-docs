@@ -23,22 +23,22 @@ async function fixture() {
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
 describe.skipIf(process.platform === 'win32')('未公開の purge 排他', () => {
-  it('共有利用と確認不足は削除前に拒否し、解放後に削除する', async () => {
+  it('他の例外処理と確認不足は削除前に拒否し、解放後に削除する', async () => {
     const { layout, lock, validate, remove } = await fixture();
     await expect(exclusivePurge({ confirmed: false, validate, remove })).rejects.toThrow(/確認/);
-    const release = await lock.acquireShared();
-    await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow(/使用中/);
+    const lease = await lock.acquireExclusive();
+    await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow(/保守操作/);
     expect(await readFile(path.join(layout.indexPath, 'data'), 'utf8')).toBe('keep');
-    await release();
+    await lease.release();
     await exclusivePurge({ confirmed: true, validate, remove });
-    const after = await lock.acquireShared();
-    await after();
+    const after = await lock.acquireExclusive({ requireComplete: true });
+    await after.release();
   });
   it('削除途中の失敗は未完了として残し、purge が勝手に解除しない', async () => {
     const { lock, validate, remove } = await fixture();
     remove.mockRejectedValueOnce(new Error('remove failed'));
     await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow('remove failed');
-    await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+    await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
     await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow(/未完了/);
     expect(remove).toHaveBeenCalledOnce();
   });
@@ -46,7 +46,6 @@ describe.skipIf(process.platform === 'win32')('未公開の purge 排他', () =>
     const { layout, lock, validate, remove } = await fixture();
     remove.mockRejectedValueOnce(new UnconfirmedProcessStopError(new Error('stop failed')));
     await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow(/停止を確認/);
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
     await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
     expect((await lstat(path.join(layout.managementPath, 'incomplete'))).isDirectory()).toBe(true);
   });
@@ -56,21 +55,19 @@ describe.skipIf(process.platform === 'win32')('未公開の purge 排他', () =>
     await expect(exclusivePurge({ confirmed: true, validate, remove })).rejects.toThrow(/変更/);
     expect(remove).not.toHaveBeenCalled();
   });
-  it('受理済み要求とサービス停止後に排他削除し、共有登録を再取得して再開する', async () => {
-    const { lock, validate, remove } = await fixture();
+  it('受理済み要求とサービス停止後に排他削除し再開する', async () => {
+    const { validate, remove } = await fixture();
     const gate = new RequestGate();
     let finish!: () => void;
     const pending = gate.run(() => new Promise<void>(resolve => { finish = resolve; }));
-    const shared = await lock.acquireShared();
-    let restartedRelease: (() => Promise<void>) | undefined;
+    const restart = vi.fn(async () => {});
     let current: ServiceInstances | null = {
       watcherProcess: { stop: vi.fn(async () => {}) },
       service: { stop: vi.fn(async () => {}) },
       dbEngine: { disconnect: vi.fn(async () => {}) },
       embeddingServer: { shutdown: vi.fn() },
-      releaseStorageRegistration: shared,
     } as unknown as ServiceInstances;
-    const lifecycle = new ServiceLifecycle(async () => { restartedRelease = await lock.acquireShared(); }, () => current, value => { current = value; });
+    const lifecycle = new ServiceLifecycle(restart, () => current, value => { current = value; });
     const running = lifecycle.maintenance(gate, () => {}, () => exclusivePurge({ confirmed: true, validate, remove }));
     await vi.waitFor(() => expect(gate.run(async () => {})).rejects.toThrow(/保守中/));
     expect(remove).not.toHaveBeenCalled();
@@ -78,9 +75,7 @@ describe.skipIf(process.platform === 'win32')('未公開の purge 排他', () =>
     await pending;
     await running;
     expect(remove).toHaveBeenCalledOnce();
-    expect(restartedRelease).toBeDefined();
-    await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
-    await restartedRelease!();
+    expect(restart).toHaveBeenCalledOnce();
     await expect(gate.run(async () => 'ok')).resolves.toBe('ok');
   });
 });

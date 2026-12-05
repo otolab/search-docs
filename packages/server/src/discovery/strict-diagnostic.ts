@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { lstat } from 'node:fs/promises';
-import { DBEngine, type ExclusiveMaintenance, type MaintenanceLock } from '@search-docs/db-engine';
+import { DBEngine } from '@search-docs/db-engine';
 import { FileStorage } from '@search-docs/storage';
 import type { SearchDocsConfig } from '@search-docs/types';
 import { FileDiscovery } from './file-discovery.js';
@@ -16,8 +16,6 @@ const MISSING_TABLE_RETRY_DELAY_MS = 100;
 export async function diagnoseStrictConfig(config: SearchDocsConfig, options: {
   skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat';
   skipDatabase?: boolean;
-  maintenanceLease?: ExclusiveMaintenance;
-  maintenanceLock?: MaintenanceLock;
 } = {}): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -38,8 +36,6 @@ function isMissingRequiredTable(error: unknown): boolean {
 async function diagnoseStrictConfigOnce(config: SearchDocsConfig, options: {
   skipTable?: 'sections' | 'index_requests' | 'writer_heartbeat';
   skipDatabase?: boolean;
-  maintenanceLease?: ExclusiveMaintenance;
-  maintenanceLock?: MaintenanceLock;
 }): Promise<void> {
   const root = config.project.root;
   for (const pattern of [...config.files.sources, ...config.files.exclude]) assertRelativePattern(pattern);

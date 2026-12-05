@@ -89,7 +89,7 @@ describe('未完了マーカーの同期', () => {
       expect(internal.connectInternal).not.toHaveBeenCalled();
       await expect(access(index)).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(access(path.join(directory, 'incomplete'))).resolves.toBeUndefined();
-      await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+      await expect(engine.isWriteAdmissionOpen()).resolves.toBe(false);
       await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
     } finally { marker.mockRestore(); }
   });
@@ -114,7 +114,7 @@ describe('未完了マーカーの同期', () => {
     try { await engine.connect(); } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(AggregateError);
     const descriptions = (failure as AggregateError).errors.map(String).join(' ');
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+    await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
     expect(descriptions).toContain('fsync failed');
     expect(descriptions).toContain('保守ロックを保持');
     expect((failure as Error).message).toContain('fsync failed');
@@ -130,6 +130,7 @@ describe('未完了マーカーの同期', () => {
     internal.connectInternal = vi.fn(async () => { internal.worker = {}; });
     internal.sendRequest = vi.fn().mockRejectedValue(new Error('diagnostic failed'));
     vi.spyOn(engine, 'disconnect').mockRejectedValue(new Error('stop failed'));
+    const complete = vi.spyOn(ExclusiveMaintenance.prototype, 'complete');
     let failure: unknown;
     try { await engine.connect(); } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(AggregateError);
@@ -137,10 +138,12 @@ describe('未完了マーカーの同期', () => {
     expect((failure as Error).message).toContain('保守 lock を保持');
     expect((failure as Error).message).toContain('stop failed');
     expect((failure as AggregateError).errors[0]).toBeInstanceOf(AggregateError);
+    expect(complete).not.toHaveBeenCalled();
+    await expect(access(path.join(root, 'control', 'incomplete'))).resolves.toBeUndefined();
     await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
   });
 
-  it('bootstrap 完了後の実 shared 登録 cleanup 失敗は登録を保持し未完了扱いにしない', async () => {
+  it('bootstrap 完了後の通常接続は marker を消す', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'maintenance-cleanup-failure-'));
     roots.push(root);
     const directory = path.join(root, 'control');
@@ -148,15 +151,18 @@ describe('未完了マーカーの同期', () => {
     const engine = new DBEngine({ dbPath: path.join(root, 'index'), maintenanceLock: lock });
     const internal = engine as unknown as { connectInternal(): Promise<void>; sendRequest(method: string): Promise<unknown>; worker: object | null };
     internal.connectInternal = vi.fn(async () => { internal.worker = {}; });
+    let preflights = 0;
     internal.sendRequest = vi.fn(async method => {
-      if (method === 'preflightModel') return { coreReady: false, requiresInitialization: true };
+      if (method === 'preflightModel') return ++preflights === 1
+        ? { coreReady: false, requiresInitialization: true }
+        : { coreReady: true, requiresInitialization: false, success: true, model_name: 'test', dimension: 2 };
       if (method === 'initModel') return { success: true };
       if (method === 'verifyInitialization') return { coreReady: true, requiresInitialization: false };
       throw new Error(`unexpected method: ${method}`);
     });
-    vi.spyOn(engine, 'releaseStorageRegistration').mockRejectedValue(new Error('registration failed'));
-    await expect(engine.connect()).rejects.toThrow(/停止後の共有登録 cleanup.*registration failed/);
-    await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+    await expect(engine.connect()).resolves.toBeUndefined();
+    const exclusive = await lock.acquireExclusive(); await exclusive.release();
+    await engine.disconnect();
     await expect(access(path.join(directory, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
     const { isUnstableOwner } = await import('../write-admission.js');
     expect(isUnstableOwner(directory)).toBe(false);
@@ -193,6 +199,6 @@ describe('未完了マーカーの同期', () => {
     state.failNextSync = true;
     await expect(lease.complete()).rejects.toThrow('fsync failed');
     await expect(lease.release()).rejects.toThrow(/ロックを保持/);
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+    await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
   });
 });

@@ -29,7 +29,7 @@ describe.skipIf(process.platform === 'win32')('rebuild target mutation boundary'
       clear: async layout => {
         order.push('clear');
         await expect(access(path.join(managementPath, 'incomplete'))).resolves.toBeUndefined();
-        await expect(new MaintenanceLock(managementPath).acquireShared()).rejects.toThrow(/保守操作/);
+        await expect(new MaintenanceLock(managementPath).acquireExclusive()).rejects.toThrow(/保守操作/);
         await rm(path.join(layout.indexPath, 'old'));
       },
       rebuild: async () => { order.push('rebuild worker'); },

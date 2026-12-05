@@ -69,13 +69,57 @@ describe('DBEngine bootstrap', () => {
       'preflightModel', 'initModel', 'verifyInitialization',
       'preflightModel',
     ]);
-    await expect(new MaintenanceLock(managementPath).acquireExclusive()).rejects.toThrow(/使用中/);
+    const lease = await new MaintenanceLock(managementPath).acquireExclusive();
+    await lease.release();
     await expect(access(path.join(managementPath, 'incomplete'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await engine.releaseStorageRegistration();
   });
 
-  it('writable worker の非変更 preflight に通る既存 DB は shared 登録する', async () => {
+  it('他者が非空 index を初期化中なら完了を待って非変更診断に合流する', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'db-bootstrap-late-'));
+    roots.push(root);
+    const indexPath = path.join(root, 'index');
+    const managementPath = path.join(root, 'maintenance');
+    const lock = new MaintenanceLock(managementPath);
+    const lease = await lock.acquireExclusive();
+    await lease.markIncomplete();
+    await mkdir(indexPath);
+    await writeFile(path.join(indexPath, 'partial'), 'initialized by first actor');
+    const engine = new DBEngine({ dbPath: indexPath, maintenanceLock: lock });
+    const internal = engine as unknown as Internals;
+    internal.connectInternal = vi.fn(async () => { internal.worker = {}; });
+    internal.sendRequest = vi.fn(async method => {
+      if (method === 'preflightModel') return { ...valid, success: true, model_name: 'test', dimension: 3 };
+      throw new Error(`unexpected method: ${method}`);
+    });
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const wait = lock.waitForExclusive.bind(lock);
+    vi.spyOn(lock, 'waitForExclusive').mockImplementation(async (...args) => {
+      entered();
+      await wait(...args);
+    });
+    let connecting: Promise<void> | undefined;
+    try {
+      connecting = engine.connect();
+      await waiting;
+      expect(internal.connectInternal).not.toHaveBeenCalled();
+      expect(internal.sendRequest).not.toHaveBeenCalled();
+      await lease.complete();
+      await lease.release();
+      await connecting;
+      expect(internal.sendRequest).toHaveBeenCalledTimes(1);
+      expect(internal.sendRequest).toHaveBeenCalledWith('preflightModel', expect.anything());
+      expect(await readFile(path.join(indexPath, 'partial'), 'utf8')).toBe('initialized by first actor');
+      await expect(access(path.join(managementPath, 'users'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await lease.release();
+      await connecting?.catch(() => {});
+      await engine.disconnect();
+    }
+  });
+
+  it('非変更 preflight に通る既存 DB は shared 登録しない', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'db-existing-'));
     roots.push(root);
     const indexPath = path.join(root, 'index');
@@ -95,7 +139,6 @@ describe('DBEngine bootstrap', () => {
     expect(internal.sendRequest).not.toHaveBeenCalledWith('initModel');
     expect(internal.sendRequest).toHaveBeenCalledTimes(1);
     await expect(readFile(path.join(indexPath, 'existing'), 'utf8')).resolves.toBe('keep');
-    await expect(access(path.join(managementPath, 'exclusive'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await engine.releaseStorageRegistration();
+    await expect(access(path.join(managementPath, 'users'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

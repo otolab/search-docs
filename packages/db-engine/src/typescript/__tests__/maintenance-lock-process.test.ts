@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { MaintenanceLock } from '../maintenance-lock.js';
+import { isWriteAdmissionOpen } from '../write-admission.js';
 
 const roots: string[] = [];
 const children: ChildProcess[] = [];
@@ -24,11 +25,11 @@ async function fixture() {
   ]);
   return { directory: path.join(root, 'control'), moduleUrl: pathToFileURL(modulePath).href };
 }
-async function startHolder(moduleUrl: string, directory: string, mode: 'shared' | 'exclusive') {
+async function startHolder(moduleUrl: string, directory: string) {
   const script = `import { MaintenanceLock } from ${JSON.stringify(moduleUrl)};
 const lock = new MaintenanceLock(process.argv[1]);
-const held = await lock.${mode === 'shared' ? 'acquireShared' : 'acquireExclusive'}();
-${mode === 'exclusive' ? 'await held.markIncomplete();' : ''}
+const held = await lock.acquireExclusive();
+await held.markIncomplete();
 process.stdout.write('ready\\n');
 setInterval(() => {}, 1000);`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -55,31 +56,20 @@ afterEach(async () => {
 });
 
 describe('実プロセス間の保守ロック', () => {
-  it('別プロセスの共有利用と強制終了後の残存登録は排他取得を妨げる', async () => {
-    const { directory, moduleUrl } = await fixture();
-    const child = await startHolder(moduleUrl, directory, 'shared');
-    const lock = new MaintenanceLock(directory);
-    await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-    await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
-  }, 20000);
-
   it('別プロセスの保守中と強制終了後は通常利用を拒否する', async () => {
     const { directory, moduleUrl } = await fixture();
-    const child = await startHolder(moduleUrl, directory, 'exclusive');
+    const child = await startHolder(moduleUrl, directory);
     const lock = new MaintenanceLock(directory);
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+    await expect(isWriteAdmissionOpen(directory)).resolves.toBe(false);
     child.kill('SIGKILL');
     await once(child, 'exit');
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+    await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
     await rmdir(path.join(directory, 'exclusive'));
-    await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+    await expect(isWriteAdmissionOpen(directory)).resolves.toBe(false);
     const retry = await lock.acquireExclusive();
     await retry.markIncomplete();
     await retry.complete();
     await retry.release();
-    const release = await lock.acquireShared();
-    await release();
+    await expect(isWriteAdmissionOpen(directory)).resolves.toBe(true);
   }, 20000);
 });

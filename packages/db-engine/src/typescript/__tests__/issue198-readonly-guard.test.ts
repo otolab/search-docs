@@ -11,7 +11,7 @@ describe('read-only index guard', () => {
     const index = path.join(root, 'index');
     const lock = new MaintenanceLock(path.join(root, 'control'));
     const lease = mode === 'lease' ? await lock.acquireExclusive() : undefined;
-    const engine = new DBEngine({ dbPath: index, readOnly: true, maintenanceLock: lock, maintenanceLease: lease });
+    const engine = new DBEngine({ dbPath: index, readOnly: true, maintenanceLock: lock });
     const internal = engine as unknown as { connectInternal(): Promise<void> };
     const start = vi.spyOn(internal, 'connectInternal');
     try {

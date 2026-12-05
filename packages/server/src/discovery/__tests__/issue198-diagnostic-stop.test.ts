@@ -9,13 +9,12 @@ import { DEFAULT_CONFIG } from '@search-docs/types';
 import { diagnoseStrictConfig } from '../strict-diagnostic.js';
 
 describe.skipIf(process.platform === 'win32')('readOnly diagnostic cleanup', () => {
-  it('readOnly child の停止未確認後も主登録を解放すれば保守を取得できる', async () => {
+  it('readOnly child の停止未確認後も保守を取得できる', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'strict-diagnostic-stop-'));
     const config = { ...DEFAULT_CONFIG, project: { ...DEFAULT_CONFIG.project, root }, files: { ...DEFAULT_CONFIG.files, sources: [] } };
     await mkdir(path.join(root, '.search-docs', 'index'), { recursive: true });
     await mkdir(path.join(root, '.search-docs', 'documents'), { recursive: true });
-    const lock = await strictMaintenanceLock({ projectRoot: root, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath, files: config.files });
-    const mainRelease = await lock.acquireShared();
+    const lock = await strictMaintenanceLock({ projectRoot: root, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath });
     const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
     type Internal = { connectInternal(): Promise<void>; worker: typeof worker; workerGroups: Set<typeof worker> };
     const connect = vi.spyOn(DBEngine.prototype as unknown as Internal, 'connectInternal').mockImplementation(async function (this: Internal) {
@@ -33,7 +32,6 @@ describe.skipIf(process.platform === 'win32')('readOnly diagnostic cleanup', () 
     try {
       await expect(diagnoseStrictConfig(config)).rejects.toBeInstanceOf(UnconfirmedProcessStopError);
       expect(connect).toHaveBeenCalledOnce();
-      await mainRelease();
       const exclusive = await lock.acquireExclusive();
       await exclusive.markIncomplete();
       await expect(diagnoseStrictConfig(config)).rejects.toBeInstanceOf(UnconfirmedProcessStopError);
@@ -49,16 +47,15 @@ describe.skipIf(process.platform === 'win32')('readOnly diagnostic cleanup', () 
   });
 
   it.each([
-    { mode: 'registration', diagnosticFailure: false },
-    { mode: 'registration', diagnosticFailure: true },
+    { mode: 'cleanup', diagnosticFailure: false },
+    { mode: 'cleanup', diagnosticFailure: true },
     { mode: 'stop', diagnosticFailure: true },
   ] as const)('$mode cleanup failure (diagnosticFailure=$diagnosticFailure) preserves classification and causes', async ({ mode, diagnosticFailure }) => {
     const root = await mkdtemp(path.join(tmpdir(), 'strict-diagnostic-cleanup-'));
     const config = { ...DEFAULT_CONFIG, project: { ...DEFAULT_CONFIG.project, root }, files: { ...DEFAULT_CONFIG.files, sources: [] } };
     await mkdir(path.join(root, '.search-docs', 'index'), { recursive: true });
     await mkdir(path.join(root, '.search-docs', 'documents'), { recursive: true });
-    const lock = await strictMaintenanceLock({ projectRoot: root, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath, files: config.files });
-    const mainRelease = await lock.acquireShared();
+    const lock = await strictMaintenanceLock({ projectRoot: root, indexPath: config.storage.indexPath, documentsPath: config.storage.documentsPath });
     const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
     type Internal = { connectInternal(): Promise<void>; worker: typeof worker; workerGroups: Set<typeof worker> };
     const connect = vi.spyOn(DBEngine.prototype as unknown as Internal, 'connectInternal').mockImplementation(async function (this: Internal) {
@@ -71,11 +68,11 @@ describe.skipIf(process.platform === 'win32')('readOnly diagnostic cleanup', () 
     else heartbeat.mockResolvedValue({ exists: false });
     const indexed = vi.spyOn(DBEngine.prototype, 'getIndexedPaths').mockResolvedValue([]);
     const pending = vi.spyOn(DBEngine.prototype, 'getPathsWithStatus').mockResolvedValue([]);
-    const registrationError = new Error('cleanup failure');
+    const cleanupError = new Error('cleanup failure');
     const disconnect = DBEngine.prototype.disconnect;
-    const release = mode === 'registration' ? vi.spyOn(DBEngine.prototype, 'disconnect').mockImplementation(async function (this: DBEngine) {
+    const release = mode === 'cleanup' ? vi.spyOn(DBEngine.prototype, 'disconnect').mockImplementation(async function (this: DBEngine) {
       await disconnect.call(this);
-      throw registrationError;
+      throw cleanupError;
     }) : undefined;
     const originalKill = process.kill.bind(process);
     const stopError = Object.assign(new Error('stop failure'), { code: 'EPERM' });
@@ -103,12 +100,11 @@ describe.skipIf(process.platform === 'win32')('readOnly diagnostic cleanup', () 
         if (mode === 'stop') {
           expect(cleanupCause).toBeInstanceOf(UnconfirmedProcessStopError);
           expect(cleanupCause.cause).toBe(stopError);
-        } else expect(cleanupCause).toBe(registrationError);
+        } else expect(cleanupCause).toBe(cleanupError);
       } else {
-        expect(failure).toBe(registrationError);
+        expect(failure).toBe(cleanupError);
       }
       expect((failure as Error).message).toContain(mode === 'stop' ? 'stop failure' : 'cleanup failure');
-      await mainRelease();
       const exclusive = await lock.acquireExclusive();
       await exclusive.release();
     } finally {
