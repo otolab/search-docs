@@ -1,4 +1,4 @@
-import { MaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { MaintenanceLock, hasUnconfirmedWritableProcessStop } from '@search-docs/db-engine';
 
 export interface PurgeLayout {
   indexPath: string;
@@ -46,7 +46,7 @@ export async function exclusivePurge(options: {
     await options.remove(checked);
     await lease.complete();
   } catch (error) {
-    if (error instanceof UnconfirmedProcessStopError) retainLock = true;
+    if (hasUnconfirmedWritableProcessStop(error)) retainLock = true;
     throw error;
   } finally {
     if (!retainLock) await lease.release();

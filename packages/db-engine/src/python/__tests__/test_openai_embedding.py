@@ -80,7 +80,7 @@ def test_legacy_openai_identity_requires_rebuild_but_builtin_still_matches():
     old = {'provider': 'openai-compatible', 'model': 'example', 'digest': '', 'dimension': 2}
     table = SimpleNamespace(to_arrow=lambda: SimpleNamespace(to_pylist=lambda: [old]))
     worker.db = SimpleNamespace(table_names=lambda: ['embedding_identity'], open_table=lambda _: table)
-    with pytest.raises(RuntimeError, match='rebuild the index'):
+    with pytest.raises(RuntimeError, match='explicit.*recover'):
         worker._check_embedding_identity('openai-compatible', 'example', 'endpoint-sha256:abc')
     old.update(provider='builtin', model='ruri-v3-30m-onnx')
     worker._check_embedding_identity('builtin', 'ruri-v3-30m-onnx', '')
@@ -92,9 +92,15 @@ def test_new_provider_receives_custom_options_without_worker_changes(monkeypatch
 
     monkeypatch.setenv('SEARCH_DOCS_EMBEDDING_PROVIDER', 'test-provider')
     monkeypatch.setenv('SEARCH_DOCS_EMBEDDING_OPTIONS', json.dumps({'region': 'asia', 'token': 'secret'}))
-    monkeypatch.setitem(EMBEDDING_PROVIDERS, 'test-provider', lambda _: json.loads(
-        os.environ['SEARCH_DOCS_EMBEDDING_OPTIONS']))
+    def initialize(worker, prepare_only=False):
+        result = json.loads(os.environ['SEARCH_DOCS_EMBEDDING_OPTIONS'])
+        worker._prepared_identity = {'provider': 'test-provider', 'model': 'test', 'digest': '', 'dimension': 2}
+        worker._prepared_model_result = result
+        return result
+    monkeypatch.setitem(EMBEDDING_PROVIDERS, 'test-provider', initialize)
     worker = SearchDocsWorker.__new__(SearchDocsWorker)
+    worker.read_only = True
+    worker._check_embedding_identity = lambda *_: None
     assert worker.init_model() == {'region': 'asia', 'token': 'secret'}
 
 

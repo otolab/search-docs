@@ -4,7 +4,7 @@
  */
 
 import * as path from 'path';
-import { DBEngine, strictMaintenanceLock, UnconfirmedProcessStopError } from '@search-docs/db-engine';
+import { DBEngine } from '@search-docs/db-engine';
 import { diagnoseStrictConfig } from '@search-docs/server';
 import { getStateErrorMessage } from '../state.js';
 import type { ToolRegistrationContext, RegisteredTool } from './types.js';
@@ -68,37 +68,25 @@ export function registerMaintenanceRepairTool(context: ToolRegistrationContext):
       }
 
       const dbPath = path.resolve(systemState.projectRoot, systemState.config.storage.indexPath);
-      const lock = await strictMaintenanceLock({
-        projectRoot: systemState.projectRoot,
-        indexPath: systemState.config.storage.indexPath,
-        documentsPath: systemState.config.storage.documentsPath,
-        files: systemState.config.files,
-      });
-      const release = await lock.acquireShared();
       let fallbackEngine: DBEngine | undefined;
-      let retainRegistration = false;
       try {
         try {
           await diagnoseStrictConfig(systemState.config);
         } catch (error) {
-          if (error instanceof UnconfirmedProcessStopError) retainRegistration = true;
-          throw new Error(`修復前の診断に失敗しました: ${String(error)}。データをバックアップし、CLI の強制修復手順を確認してください。`);
+          throw new Error(`修復前の診断に失敗しました: ${String(error)}。データをバックアップし、CLI の強制修復手順を確認してください。`, { cause: error });
         }
         const dbEngine = context.getDbEngine?.();
         if (dbEngine) {
           const result = await dbEngine.repairTables();
           return { content: [{ type: 'text' as const, text: formatRepairResult(result) }] };
         }
-        fallbackEngine = new DBEngine({ dbPath, readOnly: false });
+        fallbackEngine = new DBEngine({ dbPath, readOnly: true });
         await fallbackEngine.connect({ skipInitModel: true });
         const result = await fallbackEngine.repairTables();
         const text = formatRepairResult(result);
         return { content: [{ type: 'text' as const, text }] };
       } finally {
         await fallbackEngine?.disconnect();
-        if (!retainRegistration) {
-          await release();
-        }
       }
     })
   );

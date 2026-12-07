@@ -45,18 +45,32 @@ MCPサーバは**SearchDocsServerをin-processで直接保持**します。HTTP�
 
 ## 保存先の協調ロック
 
-標準配置の `.search-docs-maintenance` は、同じ保存先を使う search-docs プロセス間で共有利用と破壊的保守を調停する。通常起動・writer 昇格時の strict 診断、MCP / CLI の通常 repair は `admission` を取得せず、並行して実行する。診断は read-only のまま行い、必須テーブルが初期化中に見つからない場合だけ短時間の再診断を行う。再診断後も欠落や読み取り失敗が続けば起動・repair を拒否する。
+複数起動の考え方、`UNSTABLE` 状態、機能ごとの扱いの全体像は [multi-server-coordination.md](./multi-server-coordination.md) を参照する。この節は lock と marker の詳細を扱う。
+
+複数の search-docs サーバは疎結合で、それぞれ自身の整合性と失敗からの復帰を管理する。他サーバを kill / fence したり、その後始末を引き受けたりしない。通常の write / index は heartbeat で選ばれた singleton writer が行い、例外的保守・構造変更は独立した保守 lock と `UNSTABLE` で制御する。
+
+**readOnly:** 検索や診断の readOnly 利用に保守 lock・shared 登録は不要であり、外部保守を排除することも前提としない。並行変更中に読み取りが失敗することは許容し、DB の安全性は LanceDB の性質を信頼する。readOnly worker は DB を作成・修復せず、未存在・通常ディレクトリでない index は開かない。停止や cleanup の失敗は報告するが、readOnly child の停止未確認を理由に writer と同じ保護を維持したり、maintenance を阻止したりしない。停止未確認から子の生存を推測せず、自動 SIGKILL しない。
+
+標準配置の `.search-docs-maintenance` は例外の初期化・破壊的保守同士を調停する。通常 worker の接続・write / claim は shared 登録や外部 gate を使わない。cache が空なら排他下で再確認し、marker 下で初期化する。既存 cache は初期化を抑止した worker で DB 構造を非変更確認し、その worker を通常 write に再利用する。`readOnly` は全 mutation API の認可境界ではない。identity のない既存 DB、必須 table / schema を確認できない DB は通常 writer に渡さない。[確定基準](https://github.com/otolab/search-docs/issues/198#issuecomment-7365451599) を参照。
 
 | 状態 | 取得・作成する処理 | 保護するもの | 残った場合 |
 |------|--------------------|--------------|------------|
-| `gate` | 共有登録の作成・排他保守の開始時に短時間取得 | `users` の登録と `exclusive` 取得が同時に通る競合を防ぐ | 自動解除せず、通常利用と保守を拒否する |
-| `users/<UUID>` | MCP / HTTP のサービス、通常 repair など共有利用の開始時に登録 | 利用中に破壊的保守が始まらないようにする | 同じ設定での通常起動は追加登録できる。`exclusive` は登録が残る間拒否される |
-| `exclusive` | purge、rebuild、force-repair など破壊的保守の開始時に取得 | 破壊的な DB・文書変更中に通常共有利用が始まらないようにする | 自動解除せず、通常利用と他の排他保守を拒否する |
-| `incomplete` | 破壊的変更開始後、異常終了時に残す | 変更未完了のデータを通常利用へ渡さない | 通常利用を拒否する安全ラッチ。状態確認なしに削除しない |
+| `gate` | 例外保守 metadata の短時間取得 | 例外同士の操作を調停する | 自動解除しない |
+| `users/<UUID>` | 旧版や旧 API の登録 | 通常接続には不要 | 新しい `exclusive` は busy 判定に使わず、自動削除しない。旧版との相互排除は保証しない |
+| `exclusive` | 新規 DB の初期化、purge、recreate、force-repair などで取得 | 例外の処理同士を排他する。通常 write は存在を入口で確認して拒否する（原子的な fencing ではない） | 自動解除せず、有限時間待機の後も残れば手動復旧を要する |
+| `incomplete` | 初期化・変更より前に fsync して作成 | 中断状態の DB を通常 writer・初期化へ渡さない | write を拒否する `UNSTABLE` ラッチ。状態確認なしに削除しない |
 
-`gate` と `users` の作成途中に強制終了すると、`gate` または identity のない登録が残り、通常起動も fail-closed で拒否されることがある。これらは PID や所有プロセスの起動時刻を記録せず、自動回収しない。停止中のプロセス確認と手動復旧の手順は利用者向けガイドを参照する。
+新規 bootstrap は `users` に依存せず `exclusive` を取得する。通常接続は初期化途中の非空 index を診断する前にも、観測した先行例外処理の完了を最大30秒待ち、排他解除後に DB を非変更で診断する。この待機は marker の読み取りであり shared lock や gate を取得しない。待機が切れた場合や `incomplete` が残る場合は、自動回収しない。確認と後続診断は原子的ではなく、確認直後に別の処理が始まる競合を fence しない。readOnly 診断はこの待機を行わない。
 
-`admission` は旧版で診断・初期化・repair を直列化していた状態で、現行版では取得・確認しない。旧版が残した同名ディレクトリも現行版の起動を妨げない。
+管理領域と `gate` / `exclusive` / `incomplete` の作成・解除では、該当する親ディレクトリを fsync する。bootstrap は書込み可能 worker で初期化後に schema / identity を非変更検査し、worker の停止確認後に marker を削除する。その後、無登録で現在の endpoint と DB を再照合する。recreate は section の読み戻しと元文書の再確認に加え、書込み可能 worker で schema / identity を非変更検査し、停止確認してから完了する。これらは別の read-only worker による再 open ではない。CLI / MCP の purge は index 内容を削除後、空 DB を再初期化する際の schema / identity 検査を実行して worker を停止する。recreate と同じ section / source 再確認は行わない。汎用再構築 transaction の callback は必要な検査と worker 停止を完了してから戻る責任を持つ。完了前の検査失敗では marker を保持し、変更可能な worker の停止未確認では排他も保持する。readOnly 診断 child の停止未確認だけを理由には排他を保持しない。初期化後の endpoint 再照合失敗では接続を拒否するが、完了済み DB に marker を再作成しない。同期結果が不明なら marker または lock を残す側に倒す。
+
+OpenAI 互換の初期化後の identity は現在の URL・モデル設定に由来し、URL 背後のモデル実体の不変性や endpoint の可用性を保証しない。準備済み snapshot を再利用し、実際の write / 検索時に endpoint が失敗すればその処理の失敗として扱う。builtin / Ollama では最終 identity 照合に必要な通信を行う。
+
+通常 DB write / claim と watcher の文書保存入口は `exclusive` / `incomplete` を読み取り、拒否された writer は監視・索引処理を止める。確認は非原子的で、文書と index 間の整合や未作成 request の再送を保証しない。処理中の IndexRequest は `failed` にせず `processing` のまま残し、安定後に再選出された writer が `pending` に戻して再処理する。周期 optimize / pruning は通常 write の一部で、独立した `UNSTABLE` 遷移は行わない。
+
+`bootstrap` や永続 `write-admission` lock のような別状態は作らない。`exclusive` と `incomplete` が担う排他・停止後の安全ラッチと重なり、強制終了時に追加の残存物と復旧手順を増やすためである。旧版の `admission` ディレクトリは現行版では参照しない。
+
+SIGKILL、電源断、kernel crash で残った lock / marker は自動回収しない。手動復旧時は管理領域、変更可能なプロセスと保存先を確認する。現行の破壊的 CLI コマンドには別途、全アクセス停止などを利用者に確認させる条件があり、readOnly の協調モデル自体がそれを必須とするわけではない。詳細は利用者向けガイドを参照する。
 
 ## 各状態の詳細
 

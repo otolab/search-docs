@@ -1,5 +1,13 @@
 # @search-docs/db-engine
 
+## Unreleased
+
+### Breaking changes
+
+- Remove shared storage registration: `acquireStandardStorageRegistration`, `MaintenanceLock.acquireShared`, `acquireSharedAfterExclusiveWait`, `waitForUsersToExit`, and the registration identity constructor argument. `strictMaintenanceLock` no longer accepts `files`.
+- Remove `DBEngineOptions.maintenanceLease`, `DBEngine.releaseStorageRegistration()`, `DBEngine.retainStorageRegistrationOnDisconnect()`, `ExclusiveMaintenance.assertActiveFor()`, and `isOnlyReadOnlyProcessStop`. Use the existing `maintenancePath` when the management path must be specified; exceptional maintenance still requires its actual exclusive ownership and marker.
+- Existing `users` artifacts are ignored, not deleted. `waitForExclusive` remains for the bootstrap coordination path; normal reads do not require registration.
+
 ## 1.6.2
 
 ### Patch Changes

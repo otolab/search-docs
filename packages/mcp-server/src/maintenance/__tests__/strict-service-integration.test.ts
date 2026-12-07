@@ -76,7 +76,7 @@ describe.skipIf(process.platform === 'win32')('strict サービスと native wat
     const cli = (...args: string[]) => promisify(execFile)(
       process.execPath,
       [path.resolve('../cli/dist/index.js'), ...args],
-      { cwd: root, env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: '/tmp/search-docs-uv-cache' }, timeout: 60000 },
+      { cwd: root, env: { ...process.env, UV_NO_SYNC: '1', UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? path.join(root, '.uv-cache') }, timeout: 60000 },
     );
     try {
       instances = await createService(config, root, 'test');

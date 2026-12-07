@@ -42,6 +42,8 @@ export class WatcherProcess {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private masterCheckTimer: ReturnType<typeof setInterval> | null = null;
   private stopping = false;
+  private unstableWriteAdmissionClosed = false;
+  private rejoinElectionAfterUnstable = false;
   private stopPromise: Promise<void> | null = null;
   private coordination: Promise<void> | null = null;
   private heartbeatUpdates = new Set<Promise<void>>();
@@ -58,6 +60,15 @@ export class WatcherProcess {
   private heartbeatDirty = false;
   private warningTimer: ReturnType<typeof setTimeout> | null = null;
   private warningDirty = false;
+  private readonly onWriteAdmissionClosed = (error: Error): void => {
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
+    this.unstableWriteAdmissionClosed = true;
+    this.rejoinElectionAfterUnstable = true;
+    console.error('[WatcherProcess] UNSTABLE write rejected; stopping writer activity:', error);
+    void this.transitionToSleeping().catch(stopError => {
+      console.error('[WatcherProcess] Failed to stop writer activity after UNSTABLE:', stopError);
+    });
+  };
 
   // 定数
   private static readonly HEARTBEAT_INTERVAL_MS = 20_000;       // watching時の更新間隔
@@ -78,6 +89,7 @@ export class WatcherProcess {
     private onUnsafe?: (error: unknown) => void,
   ) {
     this.writerId = `${os.hostname()}-${process.pid}-${randomUUID()}`;
+    this.dbEngine.on?.('writeAdmissionClosed', this.onWriteAdmissionClosed);
     this.splitter = new MarkdownSplitter(config.indexing);
     this.discovery = new FileDiscovery({
       rootDir: config.project.root,
@@ -93,7 +105,7 @@ export class WatcherProcess {
       this.watcher.on('change', (event: FileChangeEvent) => {
         const handling = this.handleFileChange(event).catch((error) => {
           console.error('File change handling error:', error);
-          if (event.type === 'unlink') {
+          if (event.type === 'unlink' && !isWriteAdmissionClosed(error)) {
             this.deletionFailure = error instanceof Error ? error : new Error(String(error));
           }
         });
@@ -153,6 +165,7 @@ export class WatcherProcess {
     console.log('[WatcherProcess] Stopping...');
 
     this.stopping = true;
+    this.dbEngine.removeListener?.('writeAdmissionClosed', this.onWriteAdmissionClosed);
     this.stopConnectionWait();
     this.stopMasterCheck();
     await this.coordination;
@@ -217,8 +230,30 @@ export class WatcherProcess {
   private async checkAndClaimMaster(): Promise<void> {
     try {
       if (this.stopping) return;
-      const response = await this.dbEngine.getWriterHeartbeat();
+      const writeAdmissionOpen = await this.dbEngine.isWriteAdmissionOpen?.() ?? true;
+      if (!writeAdmissionOpen) {
+        this.onWriteAdmissionClosed(new Error('UNSTABLE marker が残っているため writer の選挙を保留します'));
+        return;
+      }
+      if (this.unstableWriteAdmissionClosed) this.unstableWriteAdmissionClosed = false;
+
+      let response = await this.dbEngine.getWriterHeartbeat();
       if (this.stopping) return;
+
+      if (this.rejoinElectionAfterUnstable) {
+        if (response.exists && response.heartbeat?.writerId === this.writerId) {
+          const released = await this.dbEngine.releaseWriter({ writerId: this.writerId });
+          if (this.stopping || this.unstableWriteAdmissionClosed) return;
+          if (released.success) {
+            this.claimAttempted = false;
+            this.rejoinElectionAfterUnstable = false;
+            await this.attemptClaim();
+            return;
+          }
+          response = await this.dbEngine.getWriterHeartbeat();
+        }
+        this.rejoinElectionAfterUnstable = false;
+      }
 
       if (!response.exists) {
         console.log('[WatcherProcess] No master found, attempting to claim');
@@ -260,7 +295,7 @@ export class WatcherProcess {
     const jitter = Math.random() * WatcherProcess.CLAIM_JITTER_MAX_MS;
     console.log(`[WatcherProcess] Waiting ${jitter.toFixed(0)}ms jitter before claim`);
     await this.sleep(jitter);
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
 
     this.writerState = 'claiming';
     this.claimAttempted = true;
@@ -269,14 +304,15 @@ export class WatcherProcess {
       host: os.hostname(),
       pid: process.pid,
     });
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
     console.log(`[WatcherProcess] Claimed, waiting ${WatcherProcess.CLAIM_READBACK_DELAY_MS}ms for readback`);
 
     await this.sleep(WatcherProcess.CLAIM_READBACK_DELAY_MS);
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
 
     // Readback
     const readback = await this.dbEngine.getWriterHeartbeat();
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
 
     if (!readback.exists || readback.heartbeat!.writerId !== this.writerId) {
       const winner = readback.heartbeat?.writerId ?? 'unknown';
@@ -293,13 +329,15 @@ export class WatcherProcess {
    * Watching状態に遷移（FileWatcher/IndexWorker/StartupSync起動）
    */
   private async transitionToWatching(): Promise<void> {
-    if (this.stopping || this.writerState === 'watching') return;
+    if (this.stopping || this.unstableWriteAdmissionClosed || this.writerState === 'watching') return;
 
     if (this.beforeWriter) {
       let heartbeatError: unknown;
       let pendingHeartbeat: Promise<void> = Promise.resolve();
       const timer = setInterval(() => {
+        if (this.stopping || this.unstableWriteAdmissionClosed) return;
         pendingHeartbeat = pendingHeartbeat.then(async () => {
+          if (this.stopping || this.unstableWriteAdmissionClosed) return;
           try {
             await this.dbEngine.updateHeartbeat({
               writerId: this.writerId, host: os.hostname(), pid: process.pid, state: 'claiming',
@@ -309,15 +347,17 @@ export class WatcherProcess {
       }, WatcherProcess.HEARTBEAT_INTERVAL_MS);
       try {
         await this.beforeWriter();
+        if (this.stopping || this.unstableWriteAdmissionClosed) return;
         clearInterval(timer);
         await pendingHeartbeat;
+        if (this.stopping || this.unstableWriteAdmissionClosed) return;
         if (heartbeatError) throw heartbeatError instanceof Error ? heartbeatError : new Error('Heartbeat update failed');
         const current = await this.dbEngine.getWriterHeartbeat();
-        if (this.stopping || !current.exists || current.heartbeat?.writerId !== this.writerId) {
+        if (this.stopping || this.unstableWriteAdmissionClosed || !current.exists || current.heartbeat?.writerId !== this.writerId) {
           throw new Error('writer の所有権を確認できません');
         }
       } catch (error) {
-        this.onUnsafe?.(error);
+        if (!this.unstableWriteAdmissionClosed) this.onUnsafe?.(error);
         return;
       } finally {
         clearInterval(timer);
@@ -325,6 +365,7 @@ export class WatcherProcess {
       }
     }
 
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
     console.log('[WatcherProcess] → WATCHING');
 
     const syncingMessage = '起動時照合を実行中です';
@@ -332,7 +373,7 @@ export class WatcherProcess {
     this.omittedWarnings = 0;
     // Publish the initial status atomically with the heartbeat.
     await this.heartbeatTail;
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
     await this.dbEngine.updateHeartbeat({
       writerId: this.writerId,
       host: os.hostname(),
@@ -340,7 +381,7 @@ export class WatcherProcess {
       state: 'watching',
       warnings: this.reconciliationWarnings,
     });
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
 
     // 前の writer が処理中に終了したリクエストを再実行できるようにする。
     await this.dbEngine.updateManyIndexRequests(
@@ -348,7 +389,7 @@ export class WatcherProcess {
       { status: 'pending' },
       { refreshConnection: true },
     );
-    if (this.stopping) return;
+    if (this.stopping || this.unstableWriteAdmissionClosed) return;
     this.writerState = 'watching';
 
     // パフォーマンスログ設定
@@ -586,7 +627,24 @@ export class WatcherProcess {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  // ---- 以下、既存の書き込み系メソッド（変更なし） ----
+  // ---- 以下、既存の書き込み系メソッド ----
+
+  /** 非原子的な入口確認。DB write 時にも既存の確認を行う。 */
+  private async checkDocumentWriteAdmission(): Promise<void> {
+    let open: boolean;
+    try {
+      open = await this.dbEngine.isWriteAdmissionOpen?.() ?? true;
+    } catch (error) {
+      this.onWriteAdmissionClosed(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+    if (!open) {
+      const error = new Error('DB が不安定状態または保守中のため書き込みを拒否しました');
+      error.name = 'WriteAdmissionClosedError';
+      this.onWriteAdmissionClosed(error);
+      throw error;
+    }
+  }
 
   private async handleFileChange(event: FileChangeEvent): Promise<void> {
     const generation = this.ownershipGeneration;
@@ -627,6 +685,8 @@ export class WatcherProcess {
           },
         };
 
+        await this.checkDocumentWriteAdmission();
+        if (generation !== this.ownershipGeneration) return;
         await this.storage.save(event.path, document);
         if (generation !== this.ownershipGeneration) return;
         await this.dbEngine.createIndexRequest({
@@ -684,6 +744,8 @@ export class WatcherProcess {
       },
     };
 
+    await this.checkDocumentWriteAdmission();
+    if (generation !== this.ownershipGeneration) return { success: false, sectionsCreated: 0 };
     await this.storage.save(filePath, document);
     if (generation !== this.ownershipGeneration) return { success: false, sectionsCreated: 0 };
     await this.dbEngine.createIndexRequest({
@@ -735,4 +797,8 @@ export class WatcherProcess {
       throw error;
     }
   }
+}
+
+function isWriteAdmissionClosed(error: unknown): boolean {
+  return error instanceof Error && error.name === 'WriteAdmissionClosedError';
 }

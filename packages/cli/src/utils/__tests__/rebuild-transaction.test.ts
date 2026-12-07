@@ -27,34 +27,34 @@ describe.skipIf(process.platform === 'win32')('runRebuildTransaction', () => {
     await expect(runRebuildTransaction({ ...options, prepare: async () => { throw new Error('invalid sources'); } })).rejects.toThrow('invalid sources');
     expect(options.clear).not.toHaveBeenCalled();
   });
-  it('利用中なら削除せず、解放後は再構築完了まで排他する', async () => {
+  it('他の例外処理中は削除せず、解放後は再構築完了まで排他する', async () => {
     const { lock, options } = await fixture();
-    const release = await lock.acquireShared();
-    await expect(runRebuildTransaction(options)).rejects.toThrow(/使用中/);
+    const lease = await lock.acquireExclusive();
+    await expect(runRebuildTransaction(options)).rejects.toThrow(/保守操作/);
     expect(options.clear).not.toHaveBeenCalled();
-    await release();
+    await lease.release();
     options.rebuild.mockImplementation(async snapshot => {
       expect(snapshot).toBe('snapshot');
-      await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+      await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
     });
     await runRebuildTransaction(options);
-    const after = await lock.acquireShared();
-    await after();
+    const after = await lock.acquireExclusive({ requireComplete: true });
+    await after.release();
   });
   it('再構築に失敗すると未完了のまま通常利用を拒否し、再試行で復旧する', async () => {
     const { lock, options } = await fixture();
     options.rebuild.mockRejectedValueOnce(new Error('indexing failed'));
     await expect(runRebuildTransaction(options)).rejects.toThrow('indexing failed');
-    await expect(lock.acquireShared()).rejects.toThrow(/未完了/);
+    await expect(lock.acquireExclusive({ requireComplete: true })).rejects.toThrow(/未完了/);
     await runRebuildTransaction(options);
-    const after = await lock.acquireShared();
-    await after();
+    const after = await lock.acquireExclusive({ requireComplete: true });
+    await after.release();
   });
   it('子プロセスの停止を確認できなければ排他を保持し、再試行も拒否する', async () => {
     const { lock, options } = await fixture();
     options.rebuild.mockRejectedValueOnce(new UnconfirmedProcessStopError(new Error('stop failed')));
     await expect(runRebuildTransaction(options)).rejects.toThrow(/停止を確認できません/);
-    await expect(lock.acquireShared()).rejects.toThrow(/保守操作/);
+    await expect(lock.acquireExclusive()).rejects.toThrow(/保守操作/);
     await expect(runRebuildTransaction(options)).rejects.toThrow(/保守操作/);
   });
 });

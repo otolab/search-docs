@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { strictMaintenanceLock } from '@search-docs/db-engine';
+import { DBEngine, strictMaintenanceLock } from '@search-docs/db-engine';
 import { DEFAULT_CONFIG } from '@search-docs/types';
 
 describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
@@ -62,17 +62,29 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
         ...(process.env as Record<string, string>),
         EMBEDDING_URL: embeddingUrl,
         UV_NO_SYNC: '1',
-        UV_CACHE_DIR: '/tmp/search-docs-uv-cache',
+        UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? '/tmp/search-docs-uv-cache',
       },
     };
     let killedStartup: ReturnType<typeof spawn> | undefined;
+    const connectClient = async (client: Client, label: string): Promise<void> => {
+      const transport = new StdioClientTransport(transportOptions);
+      let stderr = '';
+      transport.stderr?.on('data', (chunk: unknown) => {
+        stderr = (stderr + String(chunk)).slice(-20_000);
+      });
+      try {
+        await client.connect(transport);
+      } catch (error) {
+        throw new Error(`${label} MCP process failed to connect: ${String(error)}\n${stderr}`, { cause: error });
+      }
+    };
     try {
       const startedAt = Date.now();
       await Promise.race([
-        Promise.all(Array.from({ length: 5 }, async () => {
+        Promise.all(Array.from({ length: 5 }, async (_, index) => {
           const client = new Client({ name: 'parallel-startup-test', version: '1' });
           clients.push(client);
-          await client.connect(new StdioClientTransport(transportOptions));
+          await connectClient(client, `parallel-${index + 1}`);
         })),
         new Promise<never>((_resolve, reject) => {
           setTimeout(() => reject(new Error('5 MCP processes did not connect within 30 seconds')), 30000).unref();
@@ -84,9 +96,23 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
         projectRoot: root,
         indexPath: config.storage.indexPath,
         documentsPath: config.storage.documentsPath,
-        files: config.files,
       });
-      await expect(lock.acquireExclusive()).rejects.toThrow(/使用中/);
+      // 稼働中の通常サーバは例外排他を塞がない。marker 中の新規 write / claim は拒否する。
+      const diagnostic = new DBEngine({ dbPath: path.resolve(root, config.storage.indexPath), readOnly: true });
+      await diagnostic.connect({ skipInitModel: true });
+      const lease = await lock.acquireExclusive();
+      try {
+        await lease.markIncomplete();
+        await expect(diagnostic.claimWriter({ writerId: 'test', host: 'test', pid: process.pid }))
+          .rejects.toMatchObject({ name: 'WriteAdmissionClosedError' });
+        await expect(diagnostic.createIndexRequest({ documentPath: 'marker-test.md', documentHash: 'test' }))
+          .rejects.toMatchObject({ name: 'WriteAdmissionClosedError' });
+        await expect(clients[0].listTools()).resolves.toBeDefined();
+        await lease.complete();
+      } finally {
+        await lease.release();
+        await diagnostic.disconnect();
+      }
 
       const healthRequested = new Promise<void>(resolve => healthRequests.push(resolve));
       killedStartup = spawn(process.execPath, [path.resolve('dist/server.js'), '--project-dir', root], {
@@ -107,7 +133,7 @@ describe.skipIf(process.platform === 'win32')('MCP 並列起動', () => {
 
       const restarted = new Client({ name: 'after-sigkill', version: '1' });
       clients.push(restarted);
-      await restarted.connect(new StdioClientTransport(transportOptions));
+      await connectClient(restarted, 'after-SIGKILL restart');
     } finally {
       if (killedStartup && killedStartup.exitCode === null && killedStartup.signalCode === null) {
         const startupExit = once(killedStartup, 'exit');
