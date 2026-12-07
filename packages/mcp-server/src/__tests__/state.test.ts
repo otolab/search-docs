@@ -138,7 +138,8 @@ describe('stopService', () => {
     });
     const shutdown = vi.spyOn(EmbeddingServerProcess.prototype, 'shutdown').mockImplementation(() => {});
     try {
-      await expect(createService(DEFAULT_CONFIG, root, 'test')).rejects.toThrow('startup failed');
+      const config = { ...DEFAULT_CONFIG, project: { ...DEFAULT_CONFIG.project, root } };
+      await expect(createService(config, root, 'test')).rejects.toThrow('startup failed');
       const exclusive = await lock.acquireExclusive();
       await exclusive.release();
     } finally {

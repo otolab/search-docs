@@ -123,18 +123,25 @@ describe('process-scoped log redirection', () => {
       project,
     ], { cwd: root, env: mcpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
 
+    let serverContent = '';
+    let mcpContent = '';
     try {
       await vi.waitFor(async () => {
         const files = await readdir(logDirectory);
-        expect(files.some(file => file.startsWith('server.server.') && file.endsWith('.log'))).toBe(true);
-        expect(files.some(file => file.startsWith('server.mcp.') && file.endsWith('.log'))).toBe(true);
+        const serverLog = files.find(file => file.startsWith('server.server.') && file.endsWith('.log'));
+        const mcpLog = files.find(file => file.startsWith('server.mcp.') && file.endsWith('.log'));
+        expect(serverLog).toBeDefined();
+        expect(mcpLog).toBeDefined();
+        if (!serverLog || !mcpLog) return;
+
+        serverContent = await readFile(join(logDirectory, serverLog), 'utf8');
+        mcpContent = await readFile(join(logDirectory, mcpLog), 'utf8');
+        expect(serverContent).toContain('"role":"server"');
+        expect(serverContent).toContain('fixture-console-log');
+        expect(mcpContent).toContain('"role":"mcp"');
+        expect(mcpContent).toContain(`[mcp-server] Working directory: ${project}`);
       }, { timeout: 15000 });
 
-      const files = await readdir(logDirectory);
-      const serverLog = files.find(file => file.startsWith('server.server.') && file.endsWith('.log'))!;
-      const mcpLog = files.find(file => file.startsWith('server.mcp.') && file.endsWith('.log'))!;
-      const serverContent = await readFile(join(logDirectory, serverLog), 'utf8');
-      const mcpContent = await readFile(join(logDirectory, mcpLog), 'utf8');
       expect(serverContent).toContain('"role":"server"');
       expect(serverContent).toContain('fixture-console-log');
       expect(serverContent).not.toContain('[mcp-server]');

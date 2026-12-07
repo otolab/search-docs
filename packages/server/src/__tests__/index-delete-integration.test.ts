@@ -308,6 +308,126 @@ it('hands over between independent Node writers using the same LanceDB', async (
   }
 }, 60000);
 
+it('does not expose duplicate sections when takeover retries an in-flight request', async () => {
+  const { fork } = await import('node:child_process');
+  const root = await mkdtemp(join(tmpdir(), 'writer-takeover-duplicate-'));
+  const project = join(root, 'project');
+  const dbPath = join(root, 'db');
+  const embeddingUrlServer = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/health') { res.end(JSON.stringify({ model: 'test', vectorDimension: 256 })); return; }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const input = JSON.parse(Buffer.concat(chunks).toString()) as { input: string[] };
+    res.end(JSON.stringify({
+      embeddings: input.input.map(text => {
+        const vector = Array(256).fill(0);
+        const relevant = text.toLowerCase().includes('first section') || text.toLowerCase().includes('stable phrase section');
+        vector[relevant ? 0 : 1] = 1;
+        return vector;
+      }),
+    }));
+  });
+  await mkdir(project);
+  embeddingUrlServer.listen(0, '127.0.0.1');
+  await once(embeddingUrlServer, 'listening');
+  const port = (embeddingUrlServer.address() as { port: number }).port;
+  const children = [0, 1].map(() => fork(join(process.cwd(), 'src/__tests__/fixtures/issue150-writer.mjs'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }));
+  const dbPathArgs = { project, dbPath, storagePath: join(root, 'documents'), embeddingUrl: `http://127.0.0.1:${port}` };
+  let sequence = 0;
+  const invoke = (child: typeof children[number], command: string, args: unknown = {}) => new Promise<any>((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => { child.off('message', receive); reject(new Error(`${command} timed out`)); }, 15000);
+    const receive = (message: { id?: number; value?: unknown; error?: string }) => {
+      if (message.id !== id) return;
+      clearTimeout(timer); child.off('message', receive);
+      if (message.error) reject(new Error(message.error)); else resolve(message.value);
+    };
+    child.on('message', receive);
+    child.send({ id, command, args });
+  });
+  const waitForEvent = (child: typeof children[number], event: string) => new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { child.off('message', receive); reject(new Error(`${event} event timed out`)); }, 15000);
+    const receive = (message: { event?: string }) => {
+      if (message.event !== event) return;
+      clearTimeout(timer); child.off('message', receive); resolve();
+    };
+    child.on('message', receive);
+  });
+  let observer: DBEngine | undefined;
+  try {
+    await invoke(children[0], 'init', dbPathArgs);
+    await invoke(children[1], 'init', dbPathArgs);
+    expect(children[0].pid).not.toBe(children[1].pid);
+    await writeFile(join(project, 'a.md'), [
+      '# Duplicate reproduction',
+      'A root section and three distinct child sections.',
+      '',
+      '## First section',
+      'A stable phrase for the first section.',
+      '',
+      '## Second section',
+      'A stable phrase for the second section.',
+      '',
+      '## Third section',
+      'A stable phrase for the third section.',
+    ].join('\n'));
+    await invoke(children[0], 'event', { type: 'add', path: 'a.md' });
+
+    await invoke(children[0], 'pause-empty-section-check');
+    const emptyCheck = waitForEvent(children[0], 'empty-section-check');
+    const oldWriterRun = invoke(children[0], 'run');
+    await emptyCheck;
+    const inFlight = await invoke(children[0], 'inspect');
+    const request = inFlight.requests.find((item: { documentPath: string }) => item.documentPath === 'a.md');
+    if (!request) throw new Error('index request was not created');
+    expect(request.status).toBe('processing');
+
+    // transitionToWatching() requeues requests left in processing and refreshes the DB connection.
+    const takeover = await invoke(children[1], 'takeover');
+    expect(takeover.count).toBe(1);
+    await invoke(children[1], 'run');
+    await expect.poll(
+      async () => {
+        const result = await invoke(children[1], 'inspect');
+        return result.requests.find((item: { id: string }) => item.id === request.id)?.status;
+      },
+      { timeout: 10000, interval: 100 },
+    ).toBe('completed');
+
+    await invoke(children[0], 'resume-empty-section-check');
+    await oldWriterRun;
+
+    observer = new DBEngine({ dbPath, embeddingUrl: `http://127.0.0.1:${port}`, readOnly: true });
+    await observer.connect();
+    const sections = (await observer.getSectionsByPath('a.md')).sections;
+    const search = await observer.search({ query: 'stable phrase section', limit: 5 });
+    const storedKeys = sections.map(section => JSON.stringify([
+      section.documentPath, section.documentHash, section.sectionNumber,
+    ]));
+    const searchKeys = search.results.map(result => JSON.stringify([
+      result.documentPath, result.documentHash, result.sectionNumber,
+    ]));
+
+    const uniqueStored = new Set(storedKeys).size;
+    const expectedSearchRows = Math.min(5, uniqueStored);
+    expect({
+      stored: { rows: sections.length, uniqueLogicalSections: uniqueStored },
+      search: { rows: search.results.length, uniqueLogicalSections: new Set(searchKeys).size },
+    }).toEqual({
+      stored: { rows: uniqueStored * 2, uniqueLogicalSections: uniqueStored },
+      search: { rows: expectedSearchRows, uniqueLogicalSections: expectedSearchRows },
+    });
+    await invoke(children[0], 'exit');
+    await invoke(children[1], 'exit');
+  } finally {
+    observer?.disconnect();
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
+    embeddingUrlServer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
 it('drains a debounced deletion through the MCP stopService entry point', async () => {
   const mcpStatePath = '../../../mcp-server/dist/' + 'state.js';
   const { stopService } = await import(mcpStatePath);
